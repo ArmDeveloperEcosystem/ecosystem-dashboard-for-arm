@@ -1201,7 +1201,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
         )
         transition = lock["hardened_workflow_transition"]
         self.assertEqual(
-            "3d36bc30f469f4ecfe23cc57e972a31bcc8791ffc939b2b9b7239b18cf03afd1",
+            "8eba1849f7a576cf4d08f88749d6c059186e2bb295ddeb6d8a740980700663af",
             transition["from_sha256"],
         )
         self.assertNotIn("added_workflows", transition)
@@ -1267,7 +1267,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
             self.root, expected_base_commit=head
         )
         self.assertEqual(
-            "8eba1849f7a576cf4d08f88749d6c059186e2bb295ddeb6d8a740980700663af",
+            "d564ff786650504adbdbf898f2b1ab610506a8aaf1dbc9247dbc43ffe45f1154",
             result["workflow_sha256"],
         )
 
@@ -1527,7 +1527,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
                 "checkout_uses": 988,
                 "permission_exceptions": 4,
                 "topology_sha256": "e21bd205ec2a17600449082f909d35c9d76f0198086a5ad0162d2587361ccdbb",
-                "workflow_sha256": "8eba1849f7a576cf4d08f88749d6c059186e2bb295ddeb6d8a740980700663af",
+                "workflow_sha256": "d564ff786650504adbdbf898f2b1ab610506a8aaf1dbc9247dbc43ffe45f1154",
             },
             supply_chain.validate_hardening(
                 self.root,
