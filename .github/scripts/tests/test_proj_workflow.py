@@ -47,13 +47,21 @@ class ProjWorkflowTests(unittest.TestCase):
             "https://download.osgeo.org/proj/proj-9.7.1.tar.gz",
             self.job["env"]["PROJ_URL"],
         )
+        self.assertEqual(
+            "6c097dc803c561929cdfcc46e4bf9945ea977611fb31493ad14e88edaeae260f",
+            self.job["env"]["PROJ_SHA256"],
+        )
+        self.assertIn("sha256sum --check --strict", source)
         self.assertNotIn("--insecure", arguments)
 
     def test_download_failure_remains_terminal_before_extract_and_build(self):
         source = self.steps["install"]["run"]
         self.assertTrue(source.startswith("set -euo pipefail\n"))
         curl_start = source.index("curl -fsSL")
+        checksum_start = source.index("sha256sum --check --strict")
         tar_start = source.index("tar -xzf")
+        self.assertLess(curl_start, checksum_start)
+        self.assertLess(checksum_start, tar_start)
         self.assertLess(curl_start, tar_start)
         self.assertLess(tar_start, source.index("cmake -S"))
 
@@ -94,8 +102,84 @@ class ProjWorkflowTests(unittest.TestCase):
             self.assertIn(f"if ! {command}", regression)
         self.assertIn('echo "status=failed" >> "$GITHUB_OUTPUT"', regression)
         self.assertIn('TEST6_OUTCOME="${{ steps.test6.outcome }}"', summary)
-        self.assertIn('if [ "$TEST6_OUTCOME" = "failure" ]; then', summary)
+        self.assertIn('elif [ "$TEST6_OUTCOME" != "success" ]; then', summary)
         self.assertIn('TEST6_STATUS="failed"', summary)
+
+    def test_summary_owns_normalized_regression_outputs(self):
+        outputs = self.job["outputs"]
+        summary = self.steps["summary"]["run"]
+
+        self.assertEqual(
+            "${{ steps.summary.outputs.skipped || '0' }}",
+            outputs["tests_skipped"],
+        )
+        for name, fallback in (
+            ("regression_status", "failed"),
+            ("regression_decision", "next_regression_failed"),
+            ("regression_result", "Regression validation did not complete."),
+            ("regression_comparison", "Regression comparison summary unavailable."),
+        ):
+            self.assertEqual(
+                "${{ steps.summary.outputs."
+                + name
+                + " || '"
+                + fallback
+                + "' }}",
+                outputs[name],
+            )
+        for name in (
+            "skipped",
+            "regression_status",
+            "regression_decision",
+            "regression_result",
+            "regression_comparison",
+        ):
+            self.assertIn(f'echo "{name}=', summary)
+
+    def test_unexpected_regression_failure_is_normalized_as_failed(self):
+        summary = self.steps["summary"]["run"]
+        for number in range(1, 6):
+            summary = summary.replace(
+                f"${{{{ steps.test{number}.outputs.status || 'skipped' }}}}",
+                "passed",
+            ).replace(
+                f"${{{{ steps.test{number}.outputs.duration || 0 }}}}",
+                "0",
+            )
+        replacements = {
+            "${{ steps.test6.outputs.status || 'skipped' }}": "skipped",
+            "${{ steps.test6.outcome }}": "failure",
+            "${{ steps.test6.outputs.decision || 'not_configured' }}": "not_configured",
+            "${{ steps.test6.outputs.regression_result || 'Regression validation did not complete.' }}": "Regression validation did not complete.",
+            "${{ steps.test6.outputs.comparison || 'Regression comparison summary unavailable.' }}": "Regression comparison summary unavailable.",
+            "${{ steps.install.outcome }}": "success",
+            "${{ steps.test6.outputs.duration || 0 }}": "0",
+        }
+        for expression, value in replacements.items():
+            summary = summary.replace(expression, value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            completed = subprocess.run(
+                ["bash", "-c", summary],
+                env={**os.environ, "GITHUB_OUTPUT": str(output)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+            self.assertNotEqual(0, completed.returncode)
+            normalized = dict(
+                line.split("=", 1)
+                for line in output.read_text().splitlines()
+                if "=" in line
+            )
+            self.assertEqual("1", normalized["failed"])
+            self.assertEqual("0", normalized["skipped"])
+            self.assertEqual("failed", normalized["regression_status"])
+            self.assertEqual(
+                "next_regression_failed", normalized["regression_decision"]
+            )
 
     def test_clone_failure_is_fail_closed_with_complete_outputs(self):
         regression = self.steps["test6"]["run"]
