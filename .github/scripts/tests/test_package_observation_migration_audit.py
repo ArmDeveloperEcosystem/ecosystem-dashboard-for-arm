@@ -33,9 +33,9 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
             {'baseline_failed': 7,
              'baseline_install_failed': 2,
              'next_install_failed': 1,
-             'next_regression_failed': 8,
+             'next_regression_failed': 9,
              'not_applicable_package_manager': 7,
-             'not_configured': 941},
+             'not_configured': 940},
             self.report["fallback_counts"],
         )
         self.assertEqual(
@@ -148,9 +148,13 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
             len(remediation["package_manager_missing_explicit_skip_counter"]),
         )
         self.assertEqual(75, len(remediation["package_manager_non_skipped_status"]))
-        self.assertEqual(275, len(remediation["literal_pair_contradictions"]))
+        self.assertEqual(274, len(remediation["literal_pair_contradictions"]))
         self.assertNotIn(
             "repeatmasker",
+            [item["package_slug"] for item in remediation["literal_pair_contradictions"]],
+        )
+        self.assertNotIn(
+            "jmeter",
             [item["package_slug"] for item in remediation["literal_pair_contradictions"]],
         )
         # Samba and Xen write runtime-selected decisions; the advisory scan does
@@ -163,10 +167,11 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         )
         # The audit flags every default except not_configured, including Chef's
         # Garden's, Chiaki's and these repairs' failure defaults; runtime tests prove they stay red.
-        self.assertEqual(25, len(remediation["unsafe_fallback_workflows"]))
+        self.assertEqual(26, len(remediation["unsafe_fallback_workflows"]))
         self.assertIn("chef-infra", remediation["unsafe_fallback_workflows"])
         self.assertIn("chiaki-ng", remediation["unsafe_fallback_workflows"])
         self.assertIn("garden-linux", remediation["unsafe_fallback_workflows"])
+        self.assertIn("jmeter", remediation["unsafe_fallback_workflows"])
         self.assertIn("proj", remediation["unsafe_fallback_workflows"])
         self.assertEqual(["freecad"], remediation["package_manager_missing_decision"])
         self.assertEqual(
@@ -260,7 +265,7 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         self.assertNotIn("/private/tmp/", encoded)
         digest = hashlib.sha256((encoded + "\n").encode("ascii")).hexdigest()
         self.assertEqual(
-            '5f2e727258a7b3725dca8eacf05a355c6da0bf1b856b2c22cb7d59fc9a3e0927',
+            'b9c78dcb605aa0dfba003d82c07d5fd7b7f3a3ce1879fd61b1707479e2746641',
             digest,
         )
 
