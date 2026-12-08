@@ -27,7 +27,22 @@ mkdir -p "$(dirname "$destination")"
 download_retries=${JMETER_DOWNLOAD_RETRIES:-3}
 retry_delay=${JMETER_DOWNLOAD_RETRY_DELAY:-3}
 connect_timeout=${JMETER_DOWNLOAD_CONNECT_TIMEOUT:-30}
-max_time=${JMETER_DOWNLOAD_MAX_TIME:-600}
+max_time=${JMETER_DOWNLOAD_MAX_TIME:-120}
+retry_max_time=${JMETER_DOWNLOAD_RETRY_MAX_TIME:-240}
+origin_timeout=${JMETER_DOWNLOAD_ORIGIN_TIMEOUT:-300}
+max_filesize=${JMETER_DOWNLOAD_MAX_FILESIZE:-200000000}
+active_partial=""
+
+# Invoked indirectly by the EXIT, INT, and TERM traps below.
+# shellcheck disable=SC2329
+cleanup_partial() {
+  if [ -n "$active_partial" ]; then
+    rm -f "$active_partial"
+  fi
+}
+
+trap cleanup_partial EXIT
+trap 'cleanup_partial; exit 130' INT TERM
 
 verify_sha512() {
   local expected=$1
@@ -105,7 +120,8 @@ for url in "$@"; do
   esac
 
   partial=$(mktemp "${TMPDIR:-/tmp}/jmeter-download.XXXXXX")
-  if ! curl \
+  active_partial=$partial
+  if ! timeout --kill-after=10s "${origin_timeout}s" curl \
     --fail \
     --location \
     --proto '=https' \
@@ -115,28 +131,34 @@ for url in "$@"; do
     --retry "$download_retries" \
     --retry-delay "$retry_delay" \
     --retry-all-errors \
+    --retry-max-time "$retry_max_time" \
     --connect-timeout "$connect_timeout" \
     --max-time "$max_time" \
+    --max-filesize "$max_filesize" \
     --output "$partial" \
     "$url"; then
     echo "JMeter download failed from $url" >&2
     rm -f "$partial"
+    active_partial=""
     continue
   fi
 
   if ! verify_sha512 "$expected_sha512" "$partial"; then
     echo "JMeter checksum verification failed for $url" >&2
     rm -f "$partial"
+    active_partial=""
     continue
   fi
 
   if ! validate_archive "$partial" "$archive_root"; then
     echo "JMeter archive has an unexpected or unsafe root for $url" >&2
     rm -f "$partial"
+    active_partial=""
     continue
   fi
 
   mv -f "$partial" "$destination"
+  active_partial=""
   echo "Verified JMeter archive from $url"
   exit 0
 done

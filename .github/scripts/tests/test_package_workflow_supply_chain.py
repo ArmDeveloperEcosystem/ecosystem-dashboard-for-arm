@@ -1267,7 +1267,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
             self.root, expected_base_commit=head
         )
         self.assertEqual(
-            "b8e921ce709deaac1a2fd053c59cfcc7945b858b9e56048c0a523792bc2c6955",
+            "f740521131529adffdff900d2996f223b9284a2633166b03f0cf2c7e1b042693",
             result["workflow_sha256"],
         )
 
@@ -1527,7 +1527,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
                 "checkout_uses": 988,
                 "permission_exceptions": 4,
                 "topology_sha256": "e21bd205ec2a17600449082f909d35c9d76f0198086a5ad0162d2587361ccdbb",
-                "workflow_sha256": "b8e921ce709deaac1a2fd053c59cfcc7945b858b9e56048c0a523792bc2c6955",
+                "workflow_sha256": "f740521131529adffdff900d2996f223b9284a2633166b03f0cf2c7e1b042693",
             },
             supply_chain.validate_hardening(
                 self.root,

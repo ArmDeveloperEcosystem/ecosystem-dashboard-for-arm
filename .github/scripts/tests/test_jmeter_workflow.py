@@ -282,6 +282,35 @@ class JMeterWorkflowContractTests(unittest.TestCase):
                 self.assertIsNotNone(match)
                 self.assertIn(match.group(1), ALLOWED_ORIGINS)
 
+    def test_locked_workflow_pins_the_exact_local_helper_bytes(self):
+        env = self.job["env"]
+        expected = {
+            "DOWNLOAD_HELPER_SHA256": DOWNLOAD_HELPER,
+            "LOOPBACK_HELPER_SHA256": LOOPBACK_HELPER,
+        }
+        for variable, path in expected.items():
+            with self.subTest(variable=variable):
+                self.assertEqual(
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                    env[variable],
+                )
+                self.assertIn(f'"${variable}"', self.steps["install"]["run"])
+        self.assertEqual(
+            2,
+            self.steps["install"]["run"].count("sha256sum --check --strict"),
+        )
+
+    def test_download_budget_completes_before_the_job_deadline(self):
+        source = DOWNLOAD_HELPER.read_text()
+        self.assertIn("JMETER_DOWNLOAD_MAX_TIME:-120", source)
+        self.assertIn("JMETER_DOWNLOAD_RETRY_MAX_TIME:-240", source)
+        self.assertIn("JMETER_DOWNLOAD_ORIGIN_TIMEOUT:-300", source)
+        self.assertIn("JMETER_DOWNLOAD_MAX_FILESIZE:-200000000", source)
+        self.assertIn('timeout --kill-after=10s "${origin_timeout}s" curl', source)
+        self.assertIn('--retry-max-time "$retry_max_time"', source)
+        self.assertIn('--max-filesize "$max_filesize"', source)
+        self.assertLess(4 * 300, self.job["timeout-minutes"] * 60)
+
 
 class VerifiedJMeterDownloadTests(unittest.TestCase):
     def setUp(self):
@@ -309,6 +338,7 @@ class VerifiedJMeterDownloadTests(unittest.TestCase):
             "CURL_RESPONSES": "{}",
             "TMPDIR": str(self.root),
         }
+        self._write_timeout_stub()
         self._write_curl_stub()
         self._write_sha512sum_stub()
 
@@ -316,6 +346,17 @@ class VerifiedJMeterDownloadTests(unittest.TestCase):
         path = self.bin / name
         path.write_text(source)
         path.chmod(0o755)
+
+    def _write_timeout_stub(self):
+        self._write_executable(
+            "timeout",
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in --kill-after=*|[0-9]*[smh]) shift ;; *) break ;; esac\n"
+            "done\n"
+            "exec \"$@\"\n",
+        )
 
     def _write_curl_stub(self):
         self._write_executable(
