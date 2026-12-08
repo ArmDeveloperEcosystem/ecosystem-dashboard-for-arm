@@ -130,13 +130,16 @@ fi
         self.assertIn("11.0.0", result.stdout)
         self.assertNotIn("fixture npm failure details", result.stdout)
 
-    def test_local_manifest_limits_workaround_to_broken_yarn_core_and_satisfies_jsdom_peer(self):
+    def test_local_manifest_scopes_required_registry_workarounds_and_satisfies_jsdom_peer(self):
         result, outputs = self.run_step("install")
         self.assertEqual(0, result.returncode, result.stderr)
         manifest = json.loads((Path(self.env["BACKSTAGE_PREFIX"]) / "package.json").read_text())
         self.assertEqual({"name": "backstage-cli-smoke", "private": True,
                           "dependencies": {"@backstage/cli": "0.36.6", "jsdom": "^27.1.0"},
-                          "overrides": {"@yarnpkg/core@4.9.2": {"got": "11.8.6"}}}, manifest)
+                          "overrides": {
+                              "@yarnpkg/core@4.9.2": {"got": "11.8.6"},
+                              "anser": "2.3.5",
+                          }}, manifest)
         self.assertEqual("success", outputs["install_status"])
         for flag in ("--global", "--force", "--legacy-peer-deps", "--ignore-scripts"):
             self.assertNotIn(flag, (self.root / "npm-args").read_text().splitlines())
