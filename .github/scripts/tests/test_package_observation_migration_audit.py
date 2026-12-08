@@ -33,9 +33,9 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
             {'baseline_failed': 7,
              'baseline_install_failed': 2,
              'next_install_failed': 1,
-             'next_regression_failed': 7,
+             'next_regression_failed': 8,
              'not_applicable_package_manager': 7,
-             'not_configured': 942},
+             'not_configured': 941},
             self.report["fallback_counts"],
         )
         self.assertEqual(
@@ -136,7 +136,7 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
              'core_failed': 378,
              'passed': 6,
              'failed': 6,
-             'skipped': 691,
+             'skipped': 690,
              'duration': 9},
             {
                 key: len(value)
@@ -163,10 +163,11 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         )
         # The audit flags every default except not_configured, including Chef's
         # Garden's, Chiaki's and these repairs' failure defaults; runtime tests prove they stay red.
-        self.assertEqual(24, len(remediation["unsafe_fallback_workflows"]))
+        self.assertEqual(25, len(remediation["unsafe_fallback_workflows"]))
         self.assertIn("chef-infra", remediation["unsafe_fallback_workflows"])
         self.assertIn("chiaki-ng", remediation["unsafe_fallback_workflows"])
         self.assertIn("garden-linux", remediation["unsafe_fallback_workflows"])
+        self.assertIn("proj", remediation["unsafe_fallback_workflows"])
         self.assertEqual(["freecad"], remediation["package_manager_missing_decision"])
         self.assertEqual(
             {'test1': 25, 'test2': 32, 'test3': 33, 'test4': 26, 'test5': 29},
@@ -259,7 +260,7 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         self.assertNotIn("/private/tmp/", encoded)
         digest = hashlib.sha256((encoded + "\n").encode("ascii")).hexdigest()
         self.assertEqual(
-            '0f83823b0e333e37c31583314423fb0d1bca182580deab5f7f12ecc6d896d4fe',
+            '5f2e727258a7b3725dca8eacf05a355c6da0bf1b856b2c22cb7d59fc9a3e0927',
             digest,
         )
 
