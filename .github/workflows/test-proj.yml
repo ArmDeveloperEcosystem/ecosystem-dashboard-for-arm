@@ -82,6 +82,7 @@ on:
 jobs:
   test-proj:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       PROJ_VERSION: "9.7.1"
       PROJ_NEXT_VERSION: "9.8.0"
@@ -247,6 +248,21 @@ jobs:
           START_TIME=$(date +%s)
           CURRENT="${PROJ_VERSION}"
           LATEST="${{ steps.version.outputs.latest || 'unknown' }}"
+          fail_regression_stage() {
+            local stage="$1"
+            local installed_version="${2:-not_installed}"
+            echo "next_installed_version=$installed_version" >> "$GITHUB_OUTPUT"
+            echo "decision=next_install_failed" >> "$GITHUB_OUTPUT"
+            echo "regression_result=Next version install failed on Arm64" >> "$GITHUB_OUTPUT"
+            echo "comparison=Current pinned PROJ version $CURRENT passed smoke tests in this run, but candidate $LATEST failed during $stage on Arm64." >> "$GITHUB_OUTPUT"
+            echo "Next version installed on Arm64: $installed_version"
+            echo "Regression install result: Next version install failed on Arm64"
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            local end_time
+            end_time=$(date +%s)
+            echo "duration=$((end_time - START_TIME))" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
           echo "current_version=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "latest_version=$LATEST" >> "$GITHUB_OUTPUT"
           echo "=== Regression Validation (Next Version Install) ==="
@@ -280,10 +296,22 @@ jobs:
 
           TMP_DIR=$(mktemp -d)
           trap 'rm -rf "$TMP_DIR"' EXIT
-          git clone --depth 1 --branch "$LATEST" https://github.com/OSGeo/PROJ.git "$TMP_DIR/proj-src" >/tmp/proj-regression-clone.log 2>&1
-          cmake -S "$TMP_DIR/proj-src" -B "$TMP_DIR/proj-src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$TMP_DIR/proj-install" >/tmp/proj-regression-cmake.log 2>&1
-          cmake --build "$TMP_DIR/proj-src/build" -j2 >/tmp/proj-regression-build.log 2>&1
-          cmake --install "$TMP_DIR/proj-src/build" >/tmp/proj-regression-install.log 2>&1
+          if ! git clone --depth 1 --branch "$LATEST" https://github.com/OSGeo/PROJ.git "$TMP_DIR/proj-src" >/tmp/proj-regression-clone.log 2>&1; then
+            tail -n 50 /tmp/proj-regression-clone.log >&2 || true
+            fail_regression_stage "source clone"
+          fi
+          if ! cmake -S "$TMP_DIR/proj-src" -B "$TMP_DIR/proj-src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$TMP_DIR/proj-install" >/tmp/proj-regression-cmake.log 2>&1; then
+            tail -n 50 /tmp/proj-regression-cmake.log >&2 || true
+            fail_regression_stage "CMake configuration"
+          fi
+          if ! cmake --build "$TMP_DIR/proj-src/build" -j2 >/tmp/proj-regression-build.log 2>&1; then
+            tail -n 50 /tmp/proj-regression-build.log >&2 || true
+            fail_regression_stage "native build"
+          fi
+          if ! cmake --install "$TMP_DIR/proj-src/build" >/tmp/proj-regression-install.log 2>&1; then
+            tail -n 50 /tmp/proj-regression-install.log >&2 || true
+            fail_regression_stage "installation"
+          fi
 
           NEXT_PROJ_BIN="$TMP_DIR/proj-install/bin/proj"
           NEXT_PROJINFO_BIN="$TMP_DIR/proj-install/bin/projinfo"
@@ -404,6 +432,10 @@ jobs:
           check_core_test "${{ steps.test5.outputs.status || 'skipped' }}" "${{ steps.test5.outputs.duration || 0 }}"
 
           TEST6_STATUS="${{ steps.test6.outputs.status || 'skipped' }}"
+          TEST6_OUTCOME="${{ steps.test6.outcome }}"
+          if [ "$TEST6_OUTCOME" = "failure" ]; then
+            TEST6_STATUS="failed"
+          fi
           if [ "$TEST6_STATUS" = "passed" ]; then
             PASSED=$((PASSED + 1))
           elif [ "$TEST6_STATUS" = "failed" ]; then
