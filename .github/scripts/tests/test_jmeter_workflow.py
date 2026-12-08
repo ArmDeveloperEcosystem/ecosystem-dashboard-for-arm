@@ -1,6 +1,7 @@
 """Regression contracts for JMeter's verified downloads and real HTTP smoke."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -219,6 +220,59 @@ class JMeterWorkflowContractTests(unittest.TestCase):
         self.assertEqual("failure", fields["overall_status"])
         self.assertEqual("failing", fields["badge_status"])
 
+    def test_install_failure_emits_unknown_version_and_consistent_test_counts(self):
+        install_failed = {
+            "steps.install_state.outputs.install_status": "failed",
+        }
+
+        process, fields = self._run_step("version", install_failed)
+        self.assertEqual(0, process.returncode, process.stderr)
+        self.assertEqual("unknown", fields["version"])
+
+        observed = {}
+        for number in range(1, 6):
+            process, fields = self._run_step(f"test{number}", install_failed)
+            observed[number] = fields["status"]
+            self.assertEqual(1 if number == 1 else 0, process.returncode)
+        self.assertEqual(
+            {1: "failed", 2: "skipped", 3: "skipped", 4: "skipped", 5: "skipped"},
+            observed,
+        )
+
+        test6_values = {
+            **install_failed,
+            "steps.version.outputs.version": "unknown",
+            "steps.test1.outcome": "failure",
+        }
+        process, test6_fields = self._run_step("test6", test6_values)
+        self.assertEqual(0, process.returncode, process.stderr)
+        self.assertEqual("skipped", test6_fields["status"])
+        self.assertEqual("baseline_failed", test6_fields["decision"])
+
+        summary_values = self._summary_values()
+        summary_values.update({
+            **install_failed,
+            "steps.test1.outputs.status": "failed",
+            "steps.test2.outputs.status": "skipped",
+            "steps.test3.outputs.status": "skipped",
+            "steps.test4.outputs.status": "skipped",
+            "steps.test5.outputs.status": "skipped",
+            "steps.test6.outputs.status": "skipped",
+            "steps.test6.outputs.decision": "baseline_failed",
+            "steps.test6.outputs.duration": "0",
+        })
+        process, summary = self._run_step("summary", summary_values)
+        self.assertNotEqual(0, process.returncode)
+        self.assertEqual("0", summary["passed"])
+        self.assertEqual("1", summary["failed"])
+        self.assertEqual("5", summary["skipped"])
+        self.assertEqual("1", summary["core_failed"])
+        self.assertEqual("baseline_install_failed", summary["regression_decision"])
+        self.assertEqual(
+            "${{ steps.version.outputs.version || 'unknown' }}",
+            self.job["outputs"]["package_version"],
+        )
+
     def test_summary_keeps_all_five_baseline_tests_strict(self):
         for number in range(1, 6):
             for status in ("failed", "skipped", ""):
@@ -303,13 +357,21 @@ class JMeterWorkflowContractTests(unittest.TestCase):
     def test_download_budget_completes_before_the_job_deadline(self):
         source = DOWNLOAD_HELPER.read_text()
         self.assertIn("JMETER_DOWNLOAD_MAX_TIME:-120", source)
-        self.assertIn("JMETER_DOWNLOAD_RETRY_MAX_TIME:-240", source)
-        self.assertIn("JMETER_DOWNLOAD_ORIGIN_TIMEOUT:-300", source)
+        self.assertIn("JMETER_DOWNLOAD_RETRY_MAX_TIME:-150", source)
+        self.assertIn("JMETER_DOWNLOAD_ORIGIN_TIMEOUT:-180", source)
         self.assertIn("JMETER_DOWNLOAD_MAX_FILESIZE:-200000000", source)
         self.assertIn('timeout --kill-after=10s "${origin_timeout}s" curl', source)
         self.assertIn('--retry-max-time "$retry_max_time"', source)
         self.assertIn('--max-filesize "$max_filesize"', source)
-        self.assertLess(4 * 300, self.job["timeout-minutes"] * 60)
+        download_budget = 4 * (180 + 10)
+        functional_budget = 2 * (120 + 10)
+        package_and_validation_reserve = 300
+        worst_bounded_seconds = (
+            download_budget + functional_budget + package_and_validation_reserve
+        )
+        job_seconds = self.job["timeout-minutes"] * 60
+        self.assertLess(worst_bounded_seconds, job_seconds)
+        self.assertGreaterEqual(job_seconds - worst_bounded_seconds, 300)
 
 
 class VerifiedJMeterDownloadTests(unittest.TestCase):
@@ -563,6 +625,45 @@ class VerifiedJMeterDownloadTests(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertFalse(destination.exists())
                 self.assertEqual([], self._curl_calls())
+
+    def test_archive_safety_rejects_unsafe_members_after_checksum_verification(self):
+        url = (
+            "https://archive.apache.org/dist/jmeter/binaries/"
+            "apache-jmeter-5.6.3.tgz"
+        )
+        cases = (
+            ("absolute", f"/{self.archive_root}/bin/jmeter", tarfile.REGTYPE, ""),
+            ("traversal", f"{self.archive_root}/../escape", tarfile.REGTYPE, ""),
+            ("wrong-root", "not-jmeter/bin/jmeter", tarfile.REGTYPE, ""),
+            ("escaping-symlink", f"{self.archive_root}/bin/link", tarfile.SYMTYPE, "../../../outside"),
+            ("escaping-hardlink", f"{self.archive_root}/bin/hardlink", tarfile.LNKTYPE, "../../outside"),
+            ("fifo", f"{self.archive_root}/bin/pipe", tarfile.FIFOTYPE, ""),
+            ("device", f"{self.archive_root}/bin/device", tarfile.CHRTYPE, ""),
+        )
+        for label, member_name, member_type, link_name in cases:
+            with self.subTest(case=label):
+                self.calls.unlink(missing_ok=True)
+                fixture = self.root / f"unsafe-{label}.tgz"
+                member = tarfile.TarInfo(member_name)
+                member.type = member_type
+                member.linkname = link_name
+                data = b"fixture\n" if member_type == tarfile.REGTYPE else b""
+                member.size = len(data)
+                if member_type == tarfile.CHRTYPE:
+                    member.devmajor = 1
+                    member.devminor = 3
+                with tarfile.open(fixture, "w:gz") as archive:
+                    archive.addfile(member, io.BytesIO(data) if data else None)
+                digest = hashlib.sha512(fixture.read_bytes()).hexdigest()
+                self._responses({url: {"fixture": str(fixture)}})
+                destination = self.root / f"rejected-{label}.tgz"
+
+                result = self._run(destination, [url], digest=digest)
+
+                self.assertNotEqual(0, result.returncode, result.stdout)
+                self.assertFalse(destination.exists())
+                self.assertIn("unsafe root", result.stderr)
+                self._assert_no_partial_files(destination)
 
 
 class JMeterLoopbackSmokeTests(unittest.TestCase):

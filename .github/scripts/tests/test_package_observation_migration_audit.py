@@ -175,13 +175,14 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         self.assertIn("proj", remediation["unsafe_fallback_workflows"])
         self.assertEqual(["freecad"], remediation["package_manager_missing_decision"])
         self.assertEqual(
-            {'test1': 25, 'test2': 32, 'test3': 33, 'test4': 26, 'test5': 29},
+            {'test1': 24, 'test2': 32, 'test3': 33, 'test4': 26, 'test5': 29},
             {
                 key: len(value)
                 for key, value in remediation["baseline_literal_skip"].items()
             },
         )
         self.assertNotIn("signalfx-agent", remediation["baseline_literal_skip"]["test2"])
+        self.assertNotIn("jmeter", remediation["baseline_literal_skip"]["test1"])
         baseline_skip_workflows = {
             slug
             for workflows in remediation["baseline_literal_skip"].values()
@@ -265,7 +266,7 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         self.assertNotIn("/private/tmp/", encoded)
         digest = hashlib.sha256((encoded + "\n").encode("ascii")).hexdigest()
         self.assertEqual(
-            'b9c78dcb605aa0dfba003d82c07d5fd7b7f3a3ce1879fd61b1707479e2746641',
+            '2c15f3aec123999e63083dd1aa1416a42b9b2803eb5a69d9e595cf9e75ca25fa',
             digest,
         )
 
