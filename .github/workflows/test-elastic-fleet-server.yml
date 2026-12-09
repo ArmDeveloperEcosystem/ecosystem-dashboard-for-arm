@@ -125,17 +125,41 @@ jobs:
           set -euo pipefail
           CURRENT_VERSION="${ELASTIC_FLEET_SERVER_VERSION}"
           INSTALL_DIR="/opt/elastic-fleet-server-${CURRENT_VERSION}"
+          BASELINE_ARCHIVE="/tmp/elastic-agent-${CURRENT_VERSION}-linux-arm64.tar.gz"
+          BASELINE_URL="https://artifacts.elastic.co/downloads/beats/elastic-agent/elastic-agent-${CURRENT_VERSION}-linux-arm64.tar.gz"
           sudo rm -rf "$INSTALL_DIR"
           sudo mkdir -p "$INSTALL_DIR"
-          curl -fsSL "https://artifacts.elastic.co/downloads/beats/elastic-agent/elastic-agent-${CURRENT_VERSION}-linux-arm64.tar.gz" -o "/tmp/elastic-agent-${CURRENT_VERSION}-linux-arm64.tar.gz"
-          sudo tar -xzf "/tmp/elastic-agent-${CURRENT_VERSION}-linux-arm64.tar.gz" --strip-components=1 -C "$INSTALL_DIR"
+          rm -f "$BASELINE_ARCHIVE"
+          if ! DOWNLOAD_ATTEMPTS=3 \
+            DOWNLOAD_CONNECT_TIMEOUT=30 \
+            DOWNLOAD_MAX_TIME=300 \
+            DOWNLOAD_RETRY_DELAY=3 \
+            DOWNLOAD_WGET_TIMEOUT=60 \
+            DOWNLOAD_WGET_WAITRETRY=3 \
+            timeout --kill-after=10s 20m \
+            bash .github/scripts/download-with-fallback.sh "$BASELINE_ARCHIVE" "$BASELINE_URL"; then
+            echo "baseline_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+            echo "install_status=failed" >> "$GITHUB_OUTPUT"
+            echo "install_blocker=download_failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if ! tar -tzf "$BASELINE_ARCHIVE" >/dev/null; then
+            echo "baseline_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
+            echo "install_status=failed" >> "$GITHUB_OUTPUT"
+            echo "install_blocker=archive_invalid" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          sudo tar -xzf "$BASELINE_ARCHIVE" --strip-components=1 -C "$INSTALL_DIR"
           sudo tee /usr/local/bin/elastic-fleet-agent >/dev/null <<EOF
           #!/usr/bin/env bash
           exec "${INSTALL_DIR}/elastic-agent" "\$@"
           EOF
           sudo chmod +x /usr/local/bin/elastic-fleet-agent
 
-          COMPONENT=$(find "$INSTALL_DIR/data" -path '*/components/fleet-server' -type f | head -n 1)
+          mapfile -d '' -t COMPONENTS < <(
+            find "$INSTALL_DIR/data" -path '*/components/fleet-server' -type f -print0 | sort -z
+          )
+          COMPONENT="${COMPONENTS[0]:-}"
 
           if [ -x "$INSTALL_DIR/elastic-agent" ] \
             && [ -x /usr/local/bin/elastic-fleet-agent ] \
@@ -154,8 +178,10 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-          VERSION=$(elastic-fleet-agent version --binary-only 2>&1 | sed -n 's/.*Binary: \([0-9.]*\).*/\1/p' | head -n 1)
-          if [ -z "$VERSION" ]; then
+          VERSION_OUTPUT=$(elastic-fleet-agent version --binary-only 2>&1)
+          if [[ "$VERSION_OUTPUT" =~ Binary:[[:space:]]*([0-9.]+) ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+          else
             VERSION="${ELASTIC_FLEET_SERVER_VERSION}"
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -275,6 +301,26 @@ jobs:
           set -euo pipefail
           START_TIME=$(date +%s)
           CURRENT="${{ steps.install.outputs.baseline_version }}"
+
+          record_regression_failure() {
+            local decision="$1"
+            local installed_version="$2"
+            local result="$3"
+            local comparison="$4"
+            echo "next_installed_version=$installed_version" >> "$GITHUB_OUTPUT"
+            echo "decision=$decision" >> "$GITHUB_OUTPUT"
+            echo "regression_result=$result" >> "$GITHUB_OUTPUT"
+            echo "comparison=$comparison" >> "$GITHUB_OUTPUT"
+            echo "Next version installed on Arm64: $installed_version"
+            echo "Regression install result: $result"
+            echo "Details: $comparison"
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+            local end_time
+            end_time=$(date +%s)
+            echo "duration=$((end_time - START_TIME))" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
           echo "current_version=$CURRENT" >> "$GITHUB_OUTPUT"
           echo "=== Regression Validation (Next Version Install) ==="
           echo "Current version tested in Tests 1-5: $CURRENT"
@@ -284,25 +330,52 @@ jobs:
           echo "Next version targeted for install validation: $LATEST"
 
           if [ -z "$LATEST" ] || [ "$LATEST" = "unknown" ] || [ "$LATEST" = "not_yet_checked" ]; then
-            echo "next_installed_version=not_installed" >> "$GITHUB_OUTPUT"
-            echo "decision=next_lookup_failed" >> "$GITHUB_OUTPUT"
-            echo "regression_result=Next version lookup failed on Arm64" >> "$GITHUB_OUTPUT"
-            echo "comparison=Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but the next downloadable Elastic Agent Arm64 bundle could not be resolved for fleet-server validation." >> "$GITHUB_OUTPUT"
-            echo "Next version installed on Arm64: not_installed"
-            echo "Regression install result: Next version lookup failed on Arm64"
-            echo "Details: Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but the next downloadable Elastic Agent Arm64 bundle could not be resolved for fleet-server validation."
-            echo "status=failed" >> "$GITHUB_OUTPUT"
-            END_TIME=$(date +%s)
-            echo "duration=$((END_TIME - START_TIME))" >> "$GITHUB_OUTPUT"
-            exit 1
+            record_regression_failure \
+              "next_lookup_failed" \
+              "not_installed" \
+              "Next version lookup failed on Arm64" \
+              "Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but the next downloadable Elastic Agent Arm64 bundle could not be resolved for fleet-server validation."
           fi
 
           NEXT_DIR=$(mktemp -d)
-          curl -fsSL "https://artifacts.elastic.co/downloads/beats/elastic-agent/elastic-agent-${LATEST}-linux-arm64.tar.gz" -o "$NEXT_DIR/elastic-agent-${LATEST}-linux-arm64.tar.gz"
-          tar -xzf "$NEXT_DIR/elastic-agent-${LATEST}-linux-arm64.tar.gz" --strip-components=1 -C "$NEXT_DIR"
-          COMPONENT=$(find "$NEXT_DIR/data" -path '*/components/fleet-server' -type f | head -n 1)
-          NEXT_REPORTED=$("$NEXT_DIR/elastic-agent" version --binary-only 2>&1 | sed -n 's/.*Binary: \([0-9.]*\).*/\1/p' | head -n 1 || true)
-          if [ -z "$NEXT_REPORTED" ]; then
+          NEXT_ARCHIVE="$NEXT_DIR/elastic-agent-${LATEST}-linux-arm64.tar.gz"
+          NEXT_URL="https://artifacts.elastic.co/downloads/beats/elastic-agent/elastic-agent-${LATEST}-linux-arm64.tar.gz"
+          if ! DOWNLOAD_ATTEMPTS=3 \
+            DOWNLOAD_CONNECT_TIMEOUT=30 \
+            DOWNLOAD_MAX_TIME=300 \
+            DOWNLOAD_RETRY_DELAY=3 \
+            DOWNLOAD_WGET_TIMEOUT=60 \
+            DOWNLOAD_WGET_WAITRETRY=3 \
+            timeout --kill-after=10s 20m \
+            bash .github/scripts/download-with-fallback.sh "$NEXT_ARCHIVE" "$NEXT_URL"; then
+            record_regression_failure \
+              "next_download_failed" \
+              "download_failed" \
+              "Next version download failed on Arm64" \
+              "Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but Elastic Agent Arm64 bundle ${LATEST} could not be downloaded after bounded HTTP/1.1 retries and wget fallback."
+          fi
+          if ! tar -tzf "$NEXT_ARCHIVE" >/dev/null; then
+            record_regression_failure \
+              "next_archive_invalid" \
+              "archive_invalid" \
+              "Next version archive validation failed on Arm64" \
+              "Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but the downloaded Elastic Agent Arm64 bundle ${LATEST} was not a valid gzip tar archive."
+          fi
+          if ! tar -xzf "$NEXT_ARCHIVE" --strip-components=1 -C "$NEXT_DIR"; then
+            record_regression_failure \
+              "next_extract_failed" \
+              "extract_failed" \
+              "Next version extraction failed on Arm64" \
+              "Current pinned Elastic Fleet Server carrier bundle version ${CURRENT} passed smoke tests in this run, but the validated Elastic Agent Arm64 bundle ${LATEST} could not be extracted."
+          fi
+          mapfile -d '' -t COMPONENTS < <(
+            find "$NEXT_DIR/data" -path '*/components/fleet-server' -type f -print0 | sort -z
+          )
+          COMPONENT="${COMPONENTS[0]:-}"
+          VERSION_OUTPUT=$("$NEXT_DIR/elastic-agent" version --binary-only 2>&1 || true)
+          if [[ "$VERSION_OUTPUT" =~ Binary:[[:space:]]*([0-9.]+) ]]; then
+            NEXT_REPORTED="${BASH_REMATCH[1]}"
+          else
             NEXT_REPORTED="$LATEST"
           fi
           NEXT_INSPECT_OK=0
@@ -313,7 +386,8 @@ jobs:
               NEXT_INSPECT_OK=1
             fi
           fi
-          if ("$COMPONENT" --help >/tmp/fleet-server-next-help.log 2>&1 || true) \
+          if [ -x "$COMPONENT" ] \
+            && ("$COMPONENT" --help >/tmp/fleet-server-next-help.log 2>&1 || true) \
             && grep -Eqi 'usage|fleet-server|flags|help' /tmp/fleet-server-next-help.log; then
             NEXT_HELP_OK=1
           fi
@@ -373,6 +447,15 @@ jobs:
                 ;;
               next_install_failed|next_lookup_failed)
                 REGRESSION_RESULT="Next version install failed on Arm64"
+                ;;
+              next_download_failed)
+                REGRESSION_RESULT="Next version download failed on Arm64"
+                ;;
+              next_archive_invalid)
+                REGRESSION_RESULT="Next version archive validation failed on Arm64"
+                ;;
+              next_extract_failed)
+                REGRESSION_RESULT="Next version extraction failed on Arm64"
                 ;;
               metadata_review_required|current_is_latest_stable|pinned_is_latest|already_current|already_at_latest|at_latest|current_is_latest)
                 REGRESSION_RESULT="Tests 1-5 baseline must be older than the latest stable release"
@@ -453,6 +536,15 @@ jobs:
                 ;;
               next_install_failed|next_lookup_failed)
                 REGRESSION_RESULT="Next version install failed on Arm64"
+                ;;
+              next_download_failed)
+                REGRESSION_RESULT="Next version download failed on Arm64"
+                ;;
+              next_archive_invalid)
+                REGRESSION_RESULT="Next version archive validation failed on Arm64"
+                ;;
+              next_extract_failed)
+                REGRESSION_RESULT="Next version extraction failed on Arm64"
                 ;;
               metadata_review_required|current_is_latest_stable|pinned_is_latest|already_current|already_at_latest|at_latest|current_is_latest)
                 REGRESSION_RESULT="Tests 1-5 baseline must be older than the latest stable release"
