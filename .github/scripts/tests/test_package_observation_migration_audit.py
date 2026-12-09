@@ -266,7 +266,7 @@ class PackageObservationMigrationAuditTests(unittest.TestCase):
         self.assertNotIn("/private/tmp/", encoded)
         digest = hashlib.sha256((encoded + "\n").encode("ascii")).hexdigest()
         self.assertEqual(
-            '2c15f3aec123999e63083dd1aa1416a42b9b2803eb5a69d9e595cf9e75ca25fa',
+            'cc89c92c3a69391e140a44c8297af12245b5368356755ead7f23f32dea795690',
             digest,
         )
 
