@@ -696,7 +696,7 @@ test('Editing or clearing during a request cancels it and ignores its eventual r
 
 function kbHit(slug, extra = {}) {
     return {
-        doc_type: 'Ecosystem Dashboard', platform: 'linux', edition: 'open-source',
+        doc_type: ['compatibility'], platform: ['linux'],
         url: 'https://developer.arm.com/ecosystem-dashboard/linux/?package=' + encodeURIComponent(slug),
         ...extra
     };
@@ -730,6 +730,19 @@ test('Browser transport sends the unchanged query and scope directly to KB witho
     assert.deepEqual(f.rows.map(row => row.hidden), [false, true]);
 });
 
+test('Browser scope accepts multiple tags and the legacy scalar response during rollout', async () => {
+    for (const scope of [
+        { doc_type: ['compatibility', 'reference'], platform: ['windows', 'linux'] },
+        { doc_type: ['Ecosystem Dashboard'], platform: ['linux'] },
+        { doc_type: 'Ecosystem Dashboard', platform: 'linux', edition: 'open-source' }
+    ]) {
+        const f = browserFixture(async () => kbResponse([kbHit('postgresql', scope)]));
+        await f.app.search('databases');
+        assert.equal(f.nodes['nl-search-status'].textContent, '1 result');
+        assert.deepEqual(f.rows.map(row => row.hidden), [false, true]);
+    }
+});
+
 test('Browser transport displays local descriptions and retains KB rank without inventing records', async () => {
     const f = browserFixture(async () => kbResponse([
         kbHit('nginx', { snippet: '<img src=x onerror=alert(1)>', title: 'Invented title' }),
@@ -743,14 +756,11 @@ test('Browser transport displays local descriptions and retains KB rank without 
     assert.match(f.nodes['nl-search-notice'].textContent, /unavailable.*not shown/i);
 });
 
-test('Browser identity distinguishes same-slug editions and sends edition before retrieval', async () => {
+test('Browser retains legacy same-slug identities while filtering licenses locally from one request', async () => {
     const commercialID = 'linux/commercial_packages/postgresql.md';
-    const f = browserFixture(async url => {
-        const edition = new URL(url).searchParams.get('edition');
-        return kbResponse(edition ? [kbHit('postgresql', { edition })] : [
-            kbHit('postgresql', { edition: 'commercial' }), kbHit('postgresql')
-        ]);
-    }, { configureRows(rows) {
+    const f = browserFixture(async () => kbResponse(['commercial', 'open-source'].map(edition =>
+        kbHit('postgresql', { doc_type: 'Ecosystem Dashboard', platform: 'linux', edition })
+    )), { configureRows(rows) {
         rows[1].setAttribute('data-title-urlized', 'postgresql');
         rows[1].setAttribute('data-catalog-id', commercialID);
         rows[1].setAttribute('data-kb-edition', 'commercial');
@@ -758,11 +768,56 @@ test('Browser identity distinguishes same-slug editions and sends edition before
     await f.app.search('PostgreSQL');
     assert.equal(f.table.children[0], f.rows[1]);
     assert.deepEqual(f.rows.map(row => row.hidden), [false, false]);
-    for (const [index, edition] of [[1, 'open-source'], [2, 'commercial']]) {
+    for (const index of [1, 2, 0]) {
         f.radios.license.forEach((radio, i) => { radio.checked = i === index; });
         await f.app.search('PostgreSQL', { force: true });
-        assert.equal(new URL(f.calls.at(-1).url).searchParams.get('edition'), edition);
-        assert.deepEqual(f.rows.map(row => row.hidden), index === 1 ? [false, true] : [true, false]);
+        assert.equal(new URL(f.calls[0].url).searchParams.has('edition'), false);
+        assert.deepEqual(f.rows.map(row => row.hidden), [[false, false], [false, true], [true, false]][index]);
+    }
+    assert.equal(f.calls.length, 1);
+});
+
+function configureWeaviateEditions(rows) {
+    rows[0].setAttribute('data-title', 'Weaviate');
+    rows[1].setAttribute('data-title', 'Weaviate');
+    rows[1].setAttribute('data-catalog-id', 'linux/commercial_packages/weaviate.md');
+    rows[1].setAttribute('data-kb-edition', 'commercial');
+}
+
+test('Browser resolves editionless shared URLs by exact indexed title and filters catalog licenses locally', async () => {
+    const f = browserFixture(async () => kbResponse(['Commercial', 'Open source'].map(edition =>
+        kbHit('weaviate', { title: 'Ecosystem Dashboard — Linux — Weaviate — ' + edition })
+    )), { packageIDs: ['weaviate', 'weaviate'], configureRows: configureWeaviateEditions });
+    await f.app.search('vector databases');
+    assert.equal(f.table.children[0], f.rows[1]);
+    assert.deepEqual(f.rows.map(row => row.hidden), [false, false]);
+    for (const index of [1, 2, 0]) {
+        f.radios.license.forEach((radio, i) => { radio.checked = i === index; });
+        await f.app.search('vector databases', { force: true });
+        assert.deepEqual(f.rows.map(row => row.hidden), [[false, false], [false, true], [true, false]][index]);
+    }
+    assert.equal(f.calls.length, 1);
+    assert.equal(new URL(f.calls[0].url).searchParams.has('edition'), false);
+});
+
+test('Browser does not infer another edition or discard valid results when a shared URL is ambiguous', async () => {
+    for (const [title, visibility] of [
+        ['Ecosystem Dashboard — Linux — Weaviate — Commercial', [true, false, false]],
+        ['Ecosystem Dashboard — Linux — Weaviate — Open source', [false, true, false]],
+        [undefined, [true, true, false]],
+        ['Weaviate — Commercial', [true, true, false]],
+        ['Ecosystem Dashboard — Linux — Weaviate — Open source extra', [true, true, false]]
+    ]) {
+        const f = browserFixture(async () => kbResponse([
+            kbHit('nginx'), kbHit('weaviate', { title })
+        ]), { packageIDs: ['weaviate', 'weaviate', 'nginx'], configureRows: configureWeaviateEditions });
+        await f.app.search('vector databases');
+        assert.deepEqual(f.rows.map(row => row.hidden), visibility, title);
+        assert.equal(f.table.children[0], f.rows[2]);
+        assert.doesNotMatch(f.nodes['nl-search-status'].textContent, /Name search only/);
+        if (visibility[0] && visibility[1]) {
+            assert.match(f.nodes['nl-search-notice'].textContent, /unavailable.*not shown/i);
+        }
     }
 });
 
@@ -799,8 +854,13 @@ test('Browser results exclude catalog rows that are not supported on Arm', async
 test('Browser scope and URL errors invalidate the whole response instead of showing partial matches', async () => {
     const invalidHits = [
         null, {}, kbHit('nginx', { doc_type: 'Learning Path' }),
-        kbHit('nginx', { platform: 'windows' }), kbHit('nginx', { edition: undefined }),
-        kbHit('nginx', { edition: 'commercial' }),
+        kbHit('nginx', { platform: 'windows' }),
+        ...[undefined, null, [], {}, 1, ['reference'], ['compatibility', null]]
+            .map(doc_type => kbHit('nginx', { doc_type })),
+        ...[undefined, null, [], {}, 1, ['windows'], ['linux', 1]]
+            .map(platform => kbHit('nginx', { platform })),
+        kbHit('nginx', { edition: 'unknown' }),
+        kbHit('nginx', { doc_type: 'Ecosystem Dashboard', platform: 'linux', edition: 'commercial' }),
         ...[
             'http://developer.arm.com/ecosystem-dashboard/linux/?package=nginx',
             'https://developer.arm.com.evil.test/ecosystem-dashboard/linux/?package=nginx',
@@ -824,8 +884,8 @@ test('Browser scope and URL errors invalidate the whole response instead of show
     }
 });
 
-test('Browser edition-filter violations cannot be hidden by later local filtering', async () => {
-    const f = browserFixture(async () => kbResponse([kbHit('nginx', { edition: 'commercial' })]), {
+test('Browser license filtering leaves unrelated returned editions empty without falling back to name search', async () => {
+    const f = browserFixture(async () => kbResponse([kbHit('nginx')]), {
         configureRows(rows) {
             rows[1].setAttribute('data-kb-edition', 'commercial');
             rows[1].setAttribute('data-catalog-id', 'linux/commercial_packages/nginx.md');
@@ -833,7 +893,10 @@ test('Browser edition-filter violations cannot be hidden by later local filterin
     });
     f.radios.license.forEach((radio, i) => { radio.checked = i === 1; });
     await f.app.search('PostgreSQL');
-    assert.match(f.nodes['nl-search-status'].textContent, /Name search only/);
+    assert.equal(new URL(f.calls[0].url).searchParams.has('edition'), false);
+    assert.equal(f.nodes['nl-search-status'].textContent, 'No matches found.');
+    assert.deepEqual(f.rows.map(row => row.hidden), [true, true]);
+    assert.match(f.nodes['nl-search-details-copy'].textContent, /license.*narrow/i);
 });
 
 test('Browser transport treats empty results honestly and malformed or failed responses as unavailable', async () => {
@@ -856,7 +919,7 @@ test('Browser transport treats empty results honestly and malformed or failed re
     }
 });
 
-test('Browser cache is scoped by exact query and edition, expires and does not remember failed requests', async () => {
+test('Browser cache is scoped by exact query, expires and does not remember failed requests', async () => {
     let now = 0;
     let fail = true;
     const f = browserFixture(async () => {
@@ -875,7 +938,7 @@ test('Browser cache is scoped by exact query and edition, expires and does not r
     assert.equal(f.calls.length, 4);
     f.radios.license.forEach((radio, i) => { radio.checked = i === 1; });
     await f.app.search('databases ', { force: true });
-    assert.equal(f.calls.length, 5);
+    assert.equal(f.calls.length, 4, 'License changes reuse the same KB candidates');
 });
 
 test('Browser cache is bounded rather than retaining every search in a long-lived tab', async () => {

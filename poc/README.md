@@ -1,5 +1,9 @@
 # Linux dashboard natural-language search
 
+The request flow, KB contract and limits below describe the legacy Python
+adapter. See [Direct browser candidate](#direct-browser-candidate) for the
+updated browser integration.
+
 The KB selects relevant dashboard packages. The backend joins those results to the
 current Linux catalog, and the existing dashboard displays the matching rows in
 KB order. No additional LLM or local semantic ranking engine is used.
@@ -115,15 +119,22 @@ Dashboard browser ← ranked hits ← Arm KB
 Browser matches current package rows, applies filters and displays results
 ```
 
-The browser sends the same unchanged query and scope/edition filters. It maps
-returned URL, platform and edition to the package metadata rendered by Hugo,
-without downloading a model, semantic index or a second catalog. Current catalog
-descriptions remain the display source; KB snippets cannot create package rows.
-Category and recorded-test filters still narrow the first 50 KB candidates.
+The browser sends the unchanged query with `doc_type=Ecosystem Dashboard` and
+`platform=linux`, without `edition`. The KB retains the document-type value as
+a dashboard-specific request alias. Responses may use tag arrays
+(`doc_type: ["compatibility"]`, `platform: ["linux"]`) or the legacy strings.
+Canonical package URLs map to existing rows rendered by Hugo. A shared URL,
+such as Weaviate's, requires an exact match to the full catalog-derived KB title
+including its edition; an unresolved match is omitted with a notice. Legacy
+responses that still contain `edition` match that edition directly. Current
+catalog descriptions remain the display source; KB snippets cannot create rows.
+License, category and recorded-test filters narrow the first 50 KB candidates
+using catalog metadata, so matching packages outside that set can be missed.
 
 This is an alternative to the Python adapter, not an additional request layer.
 The browser does not call `/api/search`. Its cache lasts five minutes and holds
-at most 128 validated query/edition sets **per page session**, not across users.
+at most 128 validated query sets **per page session**, not across users. Changing
+the license filter reuses the same candidates without another KB request.
 Timeouts, invalid results and network/CORS failures use the existing labelled
 package-name fallback. No bearer token or other service secret belongs in this
 build. Request limits protecting the KB must be enforced by the KB or its gateway;
