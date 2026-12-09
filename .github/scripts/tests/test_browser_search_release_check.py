@@ -69,10 +69,24 @@ class BrowserSearchReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CORS"):
                     release.check(self.config)
 
+    def test_tag_arrays_without_edition_are_accepted(self):
+        data = copy.deepcopy(VALID)
+        hit = data["results"][0]
+        del hit["edition"]
+        hit.update(doc_type=["compatibility"], platform=["linux", "windows"], product=["arm"])
+        self.response.read.return_value = json.dumps(data).encode()
+        self.assertIn("passed", release.check(self.config))
+        request = self.open.call_args.args[0]
+        self.assertNotIn("edition", urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query))
+
     def test_malformed_empty_and_wrong_scoped_results_are_rejected(self):
         invalid = [b"not json", b"[]", b"{}", b'{"results": []}', b'{"results": [null]}']
         for key, value in (
             ("doc_type", "Learning Path"), ("platform", "windows"), ("edition", "unknown"),
+            ("edition", ["open-source"]), ("edition", None),
+            ("doc_type", []), ("doc_type", ["tutorial"]), ("doc_type", ["compatibility", None]),
+            ("platform", ["windows"]), ("platform", ["linux", 7]),
+            ("platform", {"linux": True}), ("platform", None),
             ("url", "https://example.com/ecosystem-dashboard/linux?package=nginx"),
             ("url", "https://developer.arm.com/ecosystem-dashboard/linux?package=nginx#fragment"),
         ):

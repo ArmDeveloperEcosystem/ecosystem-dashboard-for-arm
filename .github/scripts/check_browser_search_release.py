@@ -20,6 +20,12 @@ class RejectRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("KB redirects are not allowed")
 
 
+def has_tag(value, expected):
+    tags = [value] if isinstance(value, str) else value
+    return (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+            and any(tag in expected for tag in tags))
+
+
 def check(config=CONFIG):
     with config.open("rb") as source:
         params = tomllib.load(source).get("params", {})
@@ -51,9 +57,10 @@ def check(config=CONFIG):
     if not isinstance(hits, list) or len(hits) != 1:
         raise ValueError("KB must return one result for the scoped k=1 probe")
     hit = hits[0]
-    if (not isinstance(hit, dict) or hit.get("doc_type") != "Ecosystem Dashboard"
-            or hit.get("platform") != "linux"
-            or hit.get("edition") not in {"open-source", "commercial"}):
+    if (not isinstance(hit, dict)
+            or not has_tag(hit.get("doc_type"), {"Ecosystem Dashboard", "compatibility"})
+            or not has_tag(hit.get("platform"), {"linux"})
+            or ("edition" in hit and hit["edition"] not in ("open-source", "commercial"))):
         raise ValueError("KB result has invalid dashboard scope or edition")
     url = hit.get("url")
     if not isinstance(url, str) or not re.fullmatch(
