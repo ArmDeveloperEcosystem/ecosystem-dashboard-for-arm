@@ -9,9 +9,14 @@ public publishing workflow; creating the PR does not deploy it.
 
 The existing browser search implementation uses the production KB
 `https://knowledge.armdevtechapi.com/search`. It sends the user's query with
-`doc_type=Ecosystem Dashboard`, `platform=linux`, and the selected edition.
-Returned identities are matched to package rows already rendered in the page.
-KB ranking is retained; category and recorded-test filters narrow the results.
+`doc_type=Ecosystem Dashboard` and `platform=linux`. The KB preserves the
+dashboard document-type alias; `edition` is no longer sent. The browser accepts
+new tag arrays and legacy scalar metadata during the KB rollout.
+Returned package URLs are matched to rows already rendered in the page. Where
+editions share a URL, a legacy edition field or an exact catalog-derived KB title
+must identify the row; ambiguous hits are omitted with a notice. KB ranking is
+retained; catalog license, category and recorded-test filters narrow the first
+50 KB hits and can miss matches below that cutoff.
 There is no additional language model or hosted search API in this release.
 
 The shared search UI includes the approved title and subtitle from PR #1146:
