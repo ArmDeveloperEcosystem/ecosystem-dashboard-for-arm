@@ -231,8 +231,16 @@ static bool terminate_job_processes(uid_t job_uid) {
 }
 
 static void verify_privileged_entry(uid_t control_uid) {
-    if (getuid() != control_uid || geteuid() != control_uid) {
-        fail("launcher caller is not the trusted runner-control account");
+    uid_t real_uid = getuid();
+    uid_t effective_uid = geteuid();
+    if (real_uid != control_uid || effective_uid != control_uid) {
+        dprintf(STDERR_FILENO,
+                "AGI sandbox denied: launcher caller is not the trusted "
+                "runner-control account (real=%lu effective=%lu expected=%lu)\n",
+                (unsigned long)real_uid,
+                (unsigned long)effective_uid,
+                (unsigned long)control_uid);
+        exit(125);
     }
     if (getauxval(AT_SECURE) != 1) {
         fail("launcher did not enter secure-execution mode");
@@ -270,13 +278,27 @@ int main(int argc, char **argv) {
         fail("command path is outside the approved execution roots");
     }
 
-    struct passwd *control = getpwnam(CONTROL_USER);
-    struct passwd *job = getpwnam(JOB_USER);
-    struct group *work = getgrnam(WORK_GROUP);
-    if (control == NULL || job == NULL || work == NULL) {
+    /* getpwnam() reuses static storage, so copy each ID before the next lookup. */
+    struct passwd *account = getpwnam(CONTROL_USER);
+    if (account == NULL) {
         fail("runner isolation accounts are unavailable");
     }
-    verify_privileged_entry(control->pw_uid);
+    uid_t control_uid = account->pw_uid;
+
+    account = getpwnam(JOB_USER);
+    if (account == NULL) {
+        fail("runner isolation accounts are unavailable");
+    }
+    uid_t job_uid = account->pw_uid;
+    gid_t job_gid = account->pw_gid;
+
+    struct group *work = getgrnam(WORK_GROUP);
+    if (work == NULL) {
+        fail("runner isolation accounts are unavailable");
+    }
+    gid_t work_gid = work->gr_gid;
+
+    verify_privileged_entry(control_uid);
 
     char current_directory[4096];
     if (getcwd(current_directory, sizeof(current_directory)) == NULL) {
@@ -288,7 +310,7 @@ int main(int argc, char **argv) {
 
     struct stat temporary_state;
     if (lstat(JOB_TEMP, &temporary_state) != 0 || !S_ISDIR(temporary_state.st_mode) ||
-        temporary_state.st_uid != job->pw_uid || temporary_state.st_gid != work->gr_gid ||
+        temporary_state.st_uid != job_uid || temporary_state.st_gid != work_gid ||
         (temporary_state.st_mode & 07777) != 02770) {
         fail("package temporary directory ownership or mode is unsafe");
     }
@@ -310,10 +332,10 @@ int main(int argc, char **argv) {
         if (setpgid(0, 0) != 0) {
             fail_errno("unable to isolate package process group");
         }
-        gid_t groups[2] = {job->pw_gid, work->gr_gid};
+        gid_t groups[2] = {job_gid, work_gid};
         if (setgroups(2, groups) != 0 ||
-            setresgid(job->pw_gid, job->pw_gid, job->pw_gid) != 0 ||
-            setresuid(job->pw_uid, job->pw_uid, job->pw_uid) != 0) {
+            setresgid(job_gid, job_gid, job_gid) != 0 ||
+            setresuid(job_uid, job_uid, job_uid) != 0) {
             fail_errno("unable to drop to the package account");
         }
         clear_capabilities();
@@ -338,7 +360,7 @@ int main(int argc, char **argv) {
     kill(-process, SIGKILL);
 
     for (int attempt = 0; attempt < 50; attempt++) {
-        if (!terminate_job_processes(job->pw_uid)) {
+        if (!terminate_job_processes(job_uid)) {
             break;
         }
         usleep(100000);
