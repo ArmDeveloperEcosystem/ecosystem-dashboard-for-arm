@@ -102,6 +102,7 @@ reviewed_paths=(
   .github/runner/agi/libkrun-api-probe.py
   .github/runner/agi/libkrun-consumer.c
   .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
+  .github/runner/agi/test-libkrun-runner-startup.sh
   .github/runner/agi/test-verify-installed-packages.sh
   .github/runner/agi/verify-installed-packages.sh
   .github/workflows/agi-libkrun-pilot.yml
@@ -115,6 +116,7 @@ for reviewed_path in "${reviewed_paths[@]}"; do
     exit 1
   fi
 done
+bash "$SCRIPT_DIR/test-libkrun-runner-startup.sh"
 
 # shellcheck source=/dev/null
 source /etc/os-release
@@ -331,6 +333,9 @@ chmod 0711 "$INSTALL_DIR"
 chmod 0750 "$INSTALL_DIR/_work"
 RUNNER_UID=$(id -u "$RUNNER_USER")
 RUNNER_GID=$(id -g "$RUNNER_USER")
+JOB_UID=$(id -u "$JOB_USER")
+JOB_GID=$(id -g "$JOB_USER")
+WORK_GID=$(getent group "$WORK_GROUP" | cut -d: -f3)
 
 cat > "/etc/systemd/system/$SERVICE" <<EOF
 [Unit]
@@ -346,14 +351,14 @@ SupplementaryGroups=$WORK_GROUP
 WorkingDirectory=$INSTALL_DIR
 Environment=HOME=/home/$RUNNER_USER
 Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=$ADMISSION_HOOK
-TemporaryFileSystem=$INSTALL_DIR/_work:rw,size=32G,nr_inodes=1048576,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID
-TemporaryFileSystem=/tmp:rw,size=1G,nr_inodes=65536,mode=1777
-TemporaryFileSystem=/var/tmp:rw,size=1G,nr_inodes=65536,mode=1777
-ExecStartPre=+/usr/bin/install -d -m 0700 -o $RUNNER_USER -g $RUNNER_GROUP $INSTALL_DIR/_work/_temp
-ExecStartPre=+/usr/bin/install -d -m 2770 -o $JOB_USER -g $WORK_GROUP $INSTALL_DIR/_work/job-temp
-ExecStartPre=+/usr/bin/install -d -m 0700 -o $JOB_USER -g $JOB_GROUP $INSTALL_DIR/_work/job-home
-ExecStartPre=+/usr/bin/install -d -m 0750 -o $RUNNER_USER -g $WORK_GROUP $INSTALL_DIR/_work/job-inputs
-ExecStartPre=+/usr/bin/install -d -m 0700 -o $RUNNER_USER -g $RUNNER_GROUP $INSTALL_DIR/_work/trusted-results
+TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=2770,uid=$JOB_UID,gid=$WORK_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-home:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=0700,uid=$JOB_UID,gid=$JOB_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0750,uid=$RUNNER_UID,gid=$WORK_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
+TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
 ExecStart=$INSTALL_DIR/run.sh
 KillMode=control-group
 KillSignal=SIGTERM
@@ -391,6 +396,7 @@ IOWeight=50
 ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE
 EOF
 
+systemd-analyze verify "/etc/systemd/system/$SERVICE"
 systemctl daemon-reload
 systemctl start "$SERVICE"
 sleep 3

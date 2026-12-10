@@ -105,11 +105,16 @@ survives `exec`, and `/run` is memory-backed. It expires quickly and cannot be r
 or untrusted workload may run on the CRB during preparation. The permanent
 runner is stopped before host provisioning begins.
 The worker has a 45-minute hard lifetime plus CPU, memory, process, I/O, and
-file-descriptor limits. Its private work tree is a 32 GiB systemd-managed tmpfs;
-the package home is inside that tree, and private `/tmp` and `/var/tmp` mounts
-are limited to 1 GiB each. Package output therefore cannot consume the host
-filesystem, and all three mounts are discarded with the worker namespace. The
-worker also receives a private IPC namespace. Systemd
+file-descriptor limits. Systemd declares the runner work tree and each package
+directory as separate bounded tmpfs mounts with exact owners and modes. They
+are created directly in the runner's `ExecStart` mount namespace, so no
+privileged startup helper or `ExecStartPre` filesystem mutation is required and
+the GitHub runner remains unprivileged from its first instruction. The package
+scratch mount is limited to 16 GiB; the runner workspace is limited to 16 GiB;
+private `/tmp` and `/var/tmp` mounts are limited to 1 GiB each. Package output
+therefore cannot consume the host filesystem, and every private mount is
+discarded with the worker namespace. The worker also receives a private IPC
+namespace. Systemd
 automatically launches a root-owned cleanup service after every exit. A
 `Requires`/`After` dependency blocks the permanent runner until cleanup succeeds
 after an unexpected reboot. Cleanup kills both temporary accounts, verifies that
