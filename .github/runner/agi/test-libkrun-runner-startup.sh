@@ -19,6 +19,13 @@ grep -Fq 'TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,m
 grep -Fq 'ExecStart=$INSTALL_DIR/run.sh' "$PREPARE"
 
 grep -Fq '"$AGI_GUARD" "$AGI_SANDBOX" /usr/bin/mkdir -p \' "$WORKFLOW"
+test "$(grep -Fc '/usr/bin/bsdtar \' "$WORKFLOW")" -eq 2
+if grep -Fq '/usr/bin/tar \' "$WORKFLOW"; then
+  echo "GNU tar must not run inside the RestrictSUIDSGID sandbox." >&2
+  exit 1
+fi
+grep -Fxq 'libarchive-tools=3.8.5-1ubuntu2.3' \
+  "$SCRIPT_DIR/libkrun-packages.ubuntu-26.04.lock"
 if grep -Fq 'chmod 2770 \' "$WORKFLOW"; then
   echo "The hardened runner must not set SGID bits from workflow code." >&2
   exit 1
