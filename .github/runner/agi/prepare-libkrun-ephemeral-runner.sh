@@ -26,7 +26,8 @@ STATE_DIR=/var/lib/agi-libkrun-ephemeral
 CLEANUP_CERTIFICATE=/var/lib/agi-libkrun-last-cleanup
 EXPECTED_TOKEN_FILE=/run/agi-libkrun-registration-token
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPOSITORY_ROOT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)
+# Resolve the reviewed repository layout before invoking Git as root.
+REPOSITORY_ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)
 LOCK_FILE="$SCRIPT_DIR/libkrun-packages.ubuntu-26.04.lock"
 TOKEN_FILE=${1:-}
 EPHEMERAL_LABEL=${2:-}
