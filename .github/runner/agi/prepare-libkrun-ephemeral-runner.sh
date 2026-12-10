@@ -91,8 +91,6 @@ if [[ -n "$("${git_command[@]}" status --porcelain=v1 --untracked-files=all)" ]]
 fi
 
 reviewed_paths=(
-  .github/actions/apt-bootstrap/bootstrap.sh
-  .github/actions/apt-bootstrap/test-verify-installed.sh
   .github/runner/agi/admit-libkrun-job.sh
   .github/runner/agi/agi-libkrun-config-exec.c
   .github/runner/agi/agi-libkrun-sandbox-exec.c
@@ -103,6 +101,8 @@ reviewed_paths=(
   .github/runner/agi/libkrun-api-probe.py
   .github/runner/agi/libkrun-consumer.c
   .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
+  .github/runner/agi/test-verify-installed-packages.sh
+  .github/runner/agi/verify-installed-packages.sh
   .github/workflows/agi-libkrun-pilot.yml
   .github/workflows/agi-libkrun-validation.yml
 )

@@ -135,6 +135,8 @@ inputs and trusted results remain under separate control-owned directories; all
 three are removed with the worker. Network access remains enabled for the pinned
 source, firmware, Rust, and Cargo downloads required by this bounded libkrun
 pilot; this is not approval to route arbitrary package workflows to the host.
+The verification uses an AGI-only helper under `.github/runner/agi/`; the
+shared production apt bootstrap helper remains byte-for-byte unchanged.
 
 The package workflow is gated by the protected `agi-runner-pilot` environment.
 The branch is protected separately and the runner is registered only after the
