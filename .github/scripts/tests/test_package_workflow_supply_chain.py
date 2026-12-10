@@ -1201,7 +1201,7 @@ class PackageWorkflowSupplyChainTests(unittest.TestCase):
         )
         transition = lock["hardened_workflow_transition"]
         self.assertEqual(
-            "fa7838fb309008ae1c67aad0138c9afb92da0acb12e9ed06fda54bd37436bd1a",
+            "ddf094737f8248eb48cfb113a5923d93bf9e0bc509de0d5c60703a36bbd13094",
             transition["from_sha256"],
         )
         self.assertNotIn("added_workflows", transition)
