@@ -121,6 +121,8 @@ after an unexpected reboot. Cleanup kills both temporary accounts, verifies that
 no System V or POSIX IPC owned by the package UID remains, deletes the temporary
 homes, work directory, service, hooks, launchers, and local registration state,
 and only then removes the reboot gate and requests the permanent-runner restart.
+The same nested-mount and ownership contract is exercised before merge by a
+credential-free systemd fixture on a disposable GitHub-hosted Arm64 runner.
 The persistent state marker is deleted only after all package residue has been
 removed, so a failure or power loss earlier in cleanup leaves the reboot gate in
 place. It writes a root-owned, read-only
