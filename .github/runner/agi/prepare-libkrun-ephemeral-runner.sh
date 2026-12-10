@@ -250,10 +250,10 @@ for package_spec in "${packages[@]}"; do
 done
 
 timeout --signal=TERM --kill-after=60s 600s \
-  apt-get -o Acquire::Retries=3 update
+  apt-get -o Acquire::Retries=3 update </dev/null
 timeout --signal=TERM --kill-after=60s 1800s \
   env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
-  apt-get install -y --no-install-recommends "${packages[@]}"
+  apt-get install -y --no-install-recommends "${packages[@]}" </dev/null
 
 groupadd --system "$RUNNER_GROUP"
 groupadd --system "$JOB_GROUP"
