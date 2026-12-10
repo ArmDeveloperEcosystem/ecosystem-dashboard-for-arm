@@ -1,5 +1,10 @@
 # AGI CRB Ubuntu 24.04 Reimage And Runner Recovery
 
+> Status: deferred recovery option. The current approved approach keeps the CRB
+> on Ubuntu 26.04 as an explicitly labelled AGI specialized validation lane.
+> Use this recovery only if a future owner-approved Ubuntu 24.04 reimage is
+> requested.
+
 The dashboard package contract currently targets GitHub-hosted
 `ubuntu-24.04-arm`. The AGI CRB pilot proved the hardware and runner design on
 Ubuntu 26.04, but production parity requires an approved Ubuntu 24.04 AGI
