@@ -231,8 +231,16 @@ static bool terminate_job_processes(uid_t job_uid) {
 }
 
 static void verify_privileged_entry(uid_t control_uid) {
-    if (getuid() != control_uid || geteuid() != control_uid) {
-        fail("launcher caller is not the trusted runner-control account");
+    uid_t real_uid = getuid();
+    uid_t effective_uid = geteuid();
+    if (real_uid != control_uid || effective_uid != control_uid) {
+        dprintf(STDERR_FILENO,
+                "AGI sandbox denied: launcher caller is not the trusted "
+                "runner-control account (real=%lu effective=%lu expected=%lu)\n",
+                (unsigned long)real_uid,
+                (unsigned long)effective_uid,
+                (unsigned long)control_uid);
+        exit(125);
     }
     if (getauxval(AT_SECURE) != 1) {
         fail("launcher did not enter secure-execution mode");
