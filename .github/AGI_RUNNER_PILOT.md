@@ -148,7 +148,7 @@ only after local cleanup, permanent-runner recovery, and remote registration
 removal have all been verified.
 The production `.github/workflows/test-libkrun.yml` remains unchanged on its
 GitHub-hosted Ubuntu 24.04 Arm runner. The AGI pilot uses the separate
-`.github/workflows/test-libkrun-agi.yml` workflow so specialized-lane controls
+`.github/workflows/agi-libkrun-validation.yml` workflow so specialized-lane controls
 cannot alter Batch 22 or the production six-test contract.
 Its five baseline tests compile pinned libkrun source, verify the native
 AArch64 library and firmware, exercise context lifecycle and rejection

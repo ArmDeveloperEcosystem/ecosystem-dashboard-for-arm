@@ -104,7 +104,7 @@ reviewed_paths=(
   .github/runner/agi/libkrun-consumer.c
   .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
   .github/workflows/agi-libkrun-pilot.yml
-  .github/workflows/test-libkrun-agi.yml
+  .github/workflows/agi-libkrun-validation.yml
 )
 for reviewed_path in "${reviewed_paths[@]}"; do
   expected_blob=$("${git_command[@]}" rev-parse "$EXPECTED_SHA:$reviewed_path")
