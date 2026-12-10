@@ -4,18 +4,25 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PREPARE="$SCRIPT_DIR/prepare-libkrun-ephemeral-runner.sh"
+WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-validation.yml"
 
 bash -n "$PREPARE"
 test "$(grep -c '^TemporaryFileSystem=' "$PREPARE")" -eq 8
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
-grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=2770,uid=$JOB_UID,gid=$WORK_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0770,uid=$JOB_UID,gid=$WORK_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-home:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=0700,uid=$JOB_UID,gid=$JOB_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0750,uid=$RUNNER_UID,gid=$WORK_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
 grep -Fq 'ExecStart=$INSTALL_DIR/run.sh' "$PREPARE"
+
+grep -Fq '"$AGI_GUARD" "$AGI_SANDBOX" /usr/bin/mkdir -p \' "$WORKFLOW"
+if grep -Fq 'chmod 2770 \' "$WORKFLOW"; then
+  echo "The hardened runner must not set SGID bits from workflow code." >&2
+  exit 1
+fi
 
 if grep -Eq '^ExecStart=[+!]' "$PREPARE"; then
   echo "The runner must not bypass user, capability, or namespace restrictions." >&2
@@ -35,6 +42,7 @@ grep -Fq 'systemd-analyze verify "/etc/systemd/system/$SERVICE"' "$PREPARE"
 grep -Fq 'KillMode=control-group' "$PREPARE"
 grep -Fq 'RuntimeMaxSec=45min' "$PREPARE"
 grep -Fq 'Restart=no' "$PREPARE"
+grep -Fq 'RestrictSUIDSGID=true' "$PREPARE"
 grep -Fq 'ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE' \
   "$PREPARE"
 

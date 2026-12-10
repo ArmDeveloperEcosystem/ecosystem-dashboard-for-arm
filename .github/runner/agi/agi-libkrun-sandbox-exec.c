@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     struct stat temporary_state;
     if (lstat(JOB_TEMP, &temporary_state) != 0 || !S_ISDIR(temporary_state.st_mode) ||
         temporary_state.st_uid != job_uid || temporary_state.st_gid != work_gid ||
-        (temporary_state.st_mode & 07777) != 02770) {
+        (temporary_state.st_mode & 07777) != 0770) {
         fail("package temporary directory ownership or mode is unsafe");
     }
 
