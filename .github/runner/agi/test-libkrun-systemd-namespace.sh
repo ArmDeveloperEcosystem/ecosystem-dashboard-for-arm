@@ -47,7 +47,7 @@ Group=$CONTROL_GID
 WorkingDirectory=$ROOT
 TemporaryFileSystem=$WORK_ROOT:rw,nodev,nosuid,size=128M,nr_inodes=8192,mode=0755,uid=$CONTROL_UID,gid=$CONTROL_GID
 TemporaryFileSystem=$RUNNER_TEMP:rw,nodev,nosuid,size=16M,nr_inodes=1024,mode=0700,uid=$CONTROL_UID,gid=$CONTROL_GID
-TemporaryFileSystem=$JOB_TEMP:rw,nodev,nosuid,size=32M,nr_inodes=2048,mode=2770,uid=$JOB_UID,gid=$WORK_GID
+TemporaryFileSystem=$JOB_TEMP:rw,nodev,nosuid,size=32M,nr_inodes=2048,mode=0770,uid=$JOB_UID,gid=$WORK_GID
 TemporaryFileSystem=$JOB_HOME:rw,nodev,nosuid,size=16M,nr_inodes=1024,mode=0700,uid=$JOB_UID,gid=$JOB_GID
 TemporaryFileSystem=$JOB_INPUTS:rw,nodev,nosuid,size=8M,nr_inodes=512,mode=0750,uid=$CONTROL_UID,gid=$WORK_GID
 TemporaryFileSystem=$TRUSTED_RESULTS:rw,nodev,nosuid,size=8M,nr_inodes=512,mode=0700,uid=$CONTROL_UID,gid=$CONTROL_GID
@@ -85,7 +85,7 @@ test "$(inside_namespace stat -c '%u:%g:%a' "$WORK_ROOT")" = \
 test "$(inside_namespace stat -c '%u:%g:%a' "$RUNNER_TEMP")" = \
   "$CONTROL_UID:$CONTROL_GID:700"
 test "$(inside_namespace stat -c '%u:%g:%a' "$JOB_TEMP")" = \
-  "$JOB_UID:$WORK_GID:2770"
+  "$JOB_UID:$WORK_GID:770"
 test "$(inside_namespace stat -c '%u:%g:%a' "$JOB_HOME")" = \
   "$JOB_UID:$JOB_GID:700"
 test "$(inside_namespace stat -c '%u:%g:%a' "$JOB_INPUTS")" = \
