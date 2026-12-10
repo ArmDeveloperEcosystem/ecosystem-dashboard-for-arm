@@ -6,6 +6,11 @@ The permanent shared runner is installed and validated for bounded pilot work.
 It is not yet approved as a replacement for all `ubuntu-24.04-arm` package
 jobs or the 22-batch orchestrator.
 
+Current operating decision: use this as an explicitly labelled Ubuntu 26.04
+AGI specialized validation lane. GitHub-hosted Ubuntu 24.04 remains the
+production comparison lane, and AGI results must not be presented as Ubuntu
+24.04 parity.
+
 ## Runner Identity
 
 - Repository: `ArmDeveloperEcosystem/ecosystem-dashboard-for-arm`
