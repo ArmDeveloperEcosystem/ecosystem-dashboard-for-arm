@@ -103,6 +103,7 @@ reviewed_paths=(
   .github/runner/agi/libkrun-consumer.c
   .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
   .github/runner/agi/test-libkrun-runner-startup.sh
+  .github/runner/agi/test-libkrun-sandbox-capabilities.sh
   .github/runner/agi/test-libkrun-systemd-namespace.sh
   .github/runner/agi/test-verify-installed-packages.sh
   .github/runner/agi/verify-installed-packages.sh
