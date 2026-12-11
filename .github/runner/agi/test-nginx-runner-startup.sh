@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1003,SC2016
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PREPARE="$SCRIPT_DIR/prepare-nginx-ephemeral-runner.sh"
+WORKFLOW="$SCRIPT_DIR/../../workflows/agi-nginx-validation.yml"
+BUILD="$SCRIPT_DIR/build-nginx-baseline.sh"
+
+bash -n "$PREPARE"
+test "$(grep -c '^TemporaryFileSystem=' "$PREPARE")" -eq 8
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0770,uid=$JOB_UID,gid=$WORK_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-home:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=0700,uid=$JOB_UID,gid=$JOB_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0750,uid=$RUNNER_UID,gid=$WORK_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
+grep -Fq 'TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
+grep -Fq 'ExecStart=$INSTALL_DIR/run.sh' "$PREPARE"
+
+grep -Fq '/bin/bash --noprofile --norc "$AGI_JOB_INPUTS/build-nginx-baseline.sh"' "$WORKFLOW"
+test "$(grep -c '^bsdtar ' "$BUILD")" -eq 2
+if grep -Eq '(^|/|[[:space:]])tar[[:space:]]' "$BUILD"; then
+  echo "GNU tar must not run inside the RestrictSUIDSGID sandbox." >&2
+  exit 1
+fi
+grep -Fxq 'libarchive-tools=3.8.5-1ubuntu2.3' \
+  "$SCRIPT_DIR/nginx-packages.ubuntu-26.04.lock"
+if grep -Fq 'chmod 2770 \' "$WORKFLOW"; then
+  echo "The hardened runner must not set SGID bits from workflow code." >&2
+  exit 1
+fi
+
+if grep -Eq '^ExecStart=[+!]' "$PREPARE"; then
+  echo "The runner must not bypass user, capability, or namespace restrictions." >&2
+  exit 1
+fi
+
+if grep -Eq '^ExecStartPre=.*\$INSTALL_DIR/_work' "$PREPARE"; then
+  echo "Private tmpfs directories must be created in ExecStart's namespace." >&2
+  exit 1
+fi
+
+grep -Fq 'JOB_UID=$(id -u "$JOB_USER")' "$PREPARE"
+grep -Fq 'JOB_GID=$(id -g "$JOB_USER")' "$PREPARE"
+grep -Fq 'WORK_GID=$(getent group "$WORK_GROUP" | cut -d: -f3)' "$PREPARE"
+grep -Fq 'systemd-analyze verify "/etc/systemd/system/$SERVICE"' "$PREPARE"
+
+grep -Fq 'KillMode=control-group' "$PREPARE"
+grep -Fq 'RuntimeMaxSec=45min' "$PREPARE"
+grep -Fq 'Restart=no' "$PREPARE"
+grep -Fq 'RestrictSUIDSGID=true' "$PREPARE"
+grep -Fq 'ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE' \
+  "$PREPARE"
+
+echo "nginx_runner_startup_contract=verified"
