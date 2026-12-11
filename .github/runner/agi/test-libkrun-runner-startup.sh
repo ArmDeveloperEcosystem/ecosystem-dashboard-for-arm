@@ -28,6 +28,22 @@ if grep -Eq '(^|[^0-9])10\.118\.46\.33([^0-9]|$)|ranman01@' "$FINALIZER"; then
   echo "The integrated finalizer must not embed a personal account or CRB address." >&2
   exit 1
 fi
+FINALIZER_ERROR=$(mktemp)
+trap 'rm -f "$FINALIZER_ERROR"' EXIT
+if "$FINALIZER" agi-libkrun-0000000000000000000000000000000000000000 \
+  >"$FINALIZER_ERROR" 2>&1; then
+  echo "The finalizer must reject an implicit AGI host." >&2
+  exit 1
+fi
+grep -Fq 'AGI host and AGI_EXPECTED_HOST must both be supplied explicitly.' \
+  "$FINALIZER_ERROR"
+if AGI_EXPECTED_HOST=operator@agi.example \
+  "$FINALIZER" agi-libkrun-0000000000000000000000000000000000000000 \
+    operator@agi.example >"$FINALIZER_ERROR" 2>&1; then
+  echo "The finalizer must reject an implicit known-hosts file." >&2
+  exit 1
+fi
+grep -Fq 'Pinned SSH known-hosts file is unavailable:' "$FINALIZER_ERROR"
 test "$(grep -c '^TemporaryFileSystem=' "$PREPARE")" -eq 8
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
