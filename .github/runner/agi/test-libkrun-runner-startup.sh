@@ -23,6 +23,7 @@ if grep -Fq 'refs/heads/agi/runner-pilot' "$ADMISSION"; then
   exit 1
 fi
 grep -Fq 'EXPECTED_HOST=${AGI_EXPECTED_HOST:-}' "$FINALIZER"
+grep -Fq 'KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-}' "$FINALIZER"
 if grep -Eq '(^|[^0-9])10\.118\.46\.33([^0-9]|$)|ranman01@' "$FINALIZER"; then
   echo "The integrated finalizer must not embed a personal account or CRB address." >&2
   exit 1

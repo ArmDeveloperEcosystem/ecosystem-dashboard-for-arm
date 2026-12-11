@@ -5,7 +5,7 @@ REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
 RUNNER_NAME=${1:-}
 AGI_HOST=${2:-}
 EXPECTED_HOST=${AGI_EXPECTED_HOST:-}
-KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}
+KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-}
 
 if [[ ! "$RUNNER_NAME" =~ ^agi-libkrun-[a-f0-9]{40}$ ]]; then
   echo "Usage: AGI_EXPECTED_HOST=user@host AGI_KNOWN_HOSTS_FILE=/path/to/pinned-known-hosts $0 agi-libkrun-<40-character reviewed commit SHA> user@host" >&2
@@ -27,7 +27,7 @@ if [[ "$AGI_HOST" != "$EXPECTED_HOST" ]]; then
   echo "Refusing to certify an unexpected AGI host: $AGI_HOST" >&2
   exit 1
 fi
-if [[ ! -r "$KNOWN_HOSTS_FILE" ]]; then
+if [[ -z "$KNOWN_HOSTS_FILE" || ! -r "$KNOWN_HOSTS_FILE" ]]; then
   echo "Pinned SSH known-hosts file is unavailable: $KNOWN_HOSTS_FILE" >&2
   exit 1
 fi
