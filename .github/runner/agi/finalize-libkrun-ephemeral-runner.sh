@@ -3,12 +3,16 @@ set -Eeuo pipefail
 
 REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
 RUNNER_NAME=${1:-}
-AGI_HOST=${2:-ranman01@10.118.46.33}
-EXPECTED_HOST=ranman01@10.118.46.33
+AGI_HOST=${2:-}
+EXPECTED_HOST=${AGI_EXPECTED_HOST:-}
 KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}
 
 if [[ ! "$RUNNER_NAME" =~ ^agi-libkrun-[a-f0-9]{40}$ ]]; then
-  echo "Usage: $0 agi-libkrun-<40-character reviewed commit SHA>" >&2
+  echo "Usage: AGI_EXPECTED_HOST=user@host AGI_KNOWN_HOSTS_FILE=/path/to/pinned-known-hosts $0 agi-libkrun-<40-character reviewed commit SHA> user@host" >&2
+  exit 1
+fi
+if [[ -z "$AGI_HOST" || -z "$EXPECTED_HOST" ]]; then
+  echo "AGI host and AGI_EXPECTED_HOST must both be supplied explicitly." >&2
   exit 1
 fi
 command -v gh >/dev/null || {

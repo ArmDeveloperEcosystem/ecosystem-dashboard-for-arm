@@ -105,6 +105,12 @@ require a reimaged, snapshotted, or otherwise immutable worker baseline.
 5. A green package job is not publishable dashboard evidence until those
    cleanup checks are complete.
 
+The cleanup finalizer runs only from an authenticated trusted workstation. The
+operator supplies the expected `user@host` identity explicitly through both the
+`AGI_EXPECTED_HOST` environment variable and command argument, plus a dedicated
+`AGI_KNOWN_HOSTS_FILE` containing the pinned host key. The finalizer rejects a
+mismatch and contains no personal username, CRB address, or GitHub credential.
+
 ## Remaining Gates Before Migration
 
 1. Keep GitHub-hosted Ubuntu 24.04 as the comparison lane.

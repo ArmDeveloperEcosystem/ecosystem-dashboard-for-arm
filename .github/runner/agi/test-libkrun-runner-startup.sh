@@ -7,9 +7,11 @@ PREPARE="$SCRIPT_DIR/prepare-libkrun-ephemeral-runner.sh"
 WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-validation.yml"
 CALLER_WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-pilot.yml"
 ADMISSION="$SCRIPT_DIR/admit-libkrun-job.sh"
+FINALIZER="$SCRIPT_DIR/finalize-libkrun-ephemeral-runner.sh"
 
 bash -n "$PREPARE"
 bash -n "$ADMISSION"
+bash -n "$FINALIZER"
 grep -Fq '      - main' "$CALLER_WORKFLOW"
 if grep -Fq 'agi/runner-pilot' "$CALLER_WORKFLOW"; then
   echo "The integrated caller must be bound to protected main." >&2
@@ -18,6 +20,11 @@ fi
 test "$(grep -Fc 'refs/heads/main' "$ADMISSION")" -eq 3
 if grep -Fq 'refs/heads/agi/runner-pilot' "$ADMISSION"; then
   echo "The admission hook must reject the retired pilot branch." >&2
+  exit 1
+fi
+grep -Fq 'EXPECTED_HOST=${AGI_EXPECTED_HOST:-}' "$FINALIZER"
+if grep -Eq '(^|[^0-9])10\.118\.46\.33([^0-9]|$)|ranman01@' "$FINALIZER"; then
+  echo "The integrated finalizer must not embed a personal account or CRB address." >&2
   exit 1
 fi
 test "$(grep -c '^TemporaryFileSystem=' "$PREPARE")" -eq 8
