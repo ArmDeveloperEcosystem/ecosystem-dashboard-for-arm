@@ -19,7 +19,7 @@ LEASE_FILE="/dev/shm/agi-libkrun-lease-$(id -u)-$LEASE_ID"
 ACK_FILE="$LEASE_FILE.promoted"
 
 # Invoked by the EXIT trap.
-# shellcheck disable=SC2329
+# shellcheck disable=SC2317,SC2329
 cleanup() {
   local original_status=$? cleanup_status=0
   rm -f -- "$ACK_FILE" || cleanup_status=1
