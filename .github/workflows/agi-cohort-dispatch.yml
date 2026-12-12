@@ -1,0 +1,634 @@
+name: Dispatch reviewed AGI libkrun cohort
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_commit_sha:
+        description: Full reviewed commit SHA already reachable from upstream main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agi-cohort-canary-001
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Validate immutable canary-001 dispatch plan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    outputs:
+      reviewed_commit_sha: ${{ steps.outputs.outputs.reviewed_commit_sha }}
+      runner_group: ${{ steps.outputs.outputs.runner_group }}
+      runner_label: ${{ steps.outputs.outputs.runner_label }}
+      ubuntu_workflow_sha256: ${{ steps.outputs.outputs.ubuntu_workflow_sha256 }}
+      agi_workflow_sha256: ${{ steps.outputs.outputs.agi_workflow_sha256 }}
+      test_scope_sha256: ${{ steps.outputs.outputs.test_scope_sha256 }}
+      manifest_digest: ${{ steps.outputs.outputs.manifest_digest }}
+      cohort_id: ${{ steps.outputs.outputs.cohort_id }}
+      plan_digest: ${{ steps.outputs.outputs.plan_digest }}
+      expected_os_delta_reason: ${{ steps.outputs.outputs.expected_os_delta_reason }}
+    steps:
+      - name: Check out trusted dispatcher at the triggering main commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          path: dispatcher
+          persist-credentials: false
+
+      - name: Reject non-upstream, non-main or noncanonical requests
+        env:
+          REVIEWED_COMMIT_SHA: ${{ inputs.reviewed_commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = \
+            ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REVIEWED_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$REVIEWED_COMMIT_SHA" = "$GITHUB_SHA"
+          test "$(git -C dispatcher rev-parse --verify 'HEAD^{commit}')" = \
+            "$GITHUB_SHA"
+          test -z "$(git -C dispatcher status --porcelain=v1 --untracked-files=all)"
+
+      - name: Check out the exact reviewed commit without credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
+          ref: ${{ inputs.reviewed_commit_sha }}
+          fetch-depth: 0
+          path: reviewed
+          persist-credentials: false
+
+      - name: Prove the reviewed commit is reachable from upstream main
+        env:
+          REVIEWED_COMMIT_SHA: ${{ inputs.reviewed_commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C reviewed remote get-url origin)" = \
+            https://github.com/ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
+          test "$(git -C reviewed rev-parse --verify 'HEAD^{commit}')" = \
+            "$REVIEWED_COMMIT_SHA"
+          git -C reviewed fetch --no-tags --prune origin \
+            +refs/heads/main:refs/remotes/origin/main
+          git -C reviewed merge-base --is-ancestor \
+            "$REVIEWED_COMMIT_SHA" refs/remotes/origin/main
+          test -z "$(git -C reviewed status --porcelain=v1 --untracked-files=all)"
+
+      - name: Install the checksum-pinned YAML parser
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/agi-dispatch-venv"
+          "$RUNNER_TEMP/agi-dispatch-venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-deps \
+            --only-binary=:all: \
+            --require-hashes \
+            --requirement dispatcher/.github/scripts/requirements-exact-run.txt
+
+      - name: Build the canonical trusted dispatch plan
+        env:
+          REVIEWED_COMMIT_SHA: ${{ inputs.reviewed_commit_sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/agi-dispatch-venv/bin/python" \
+            dispatcher/.github/scripts/agi_dispatch_plan.py \
+            --upstream-repository \
+              ArmDeveloperEcosystem/ecosystem-dashboard-for-arm \
+            --reviewed-commit-sha "$REVIEWED_COMMIT_SHA" \
+            --manifest dispatcher/.github/runner/agi/cohorts/canary-001.yml \
+            --repository-root reviewed > "$RUNNER_TEMP/agi-dispatch-plan.json"
+
+      - name: Prove local reusable workflow provenance
+        env:
+          PLAN_PATH: ${{ runner.temp }}/agi-dispatch-plan.json
+        run: |
+          set -euo pipefail
+          cmp --silent \
+            dispatcher/.github/workflows/agi-libkrun-validation.yml \
+            reviewed/.github/workflows/agi-libkrun-validation.yml
+          cmp --silent \
+            dispatcher/.github/workflows/test-libkrun.yml \
+            reviewed/.github/workflows/test-libkrun.yml
+          "$RUNNER_TEMP/agi-dispatch-venv/bin/python" - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          plan = json.loads(Path(os.environ["PLAN_PATH"]).read_text(encoding="ascii"))
+          dispatch = plan["dispatch"]
+          if set(dispatch) != {
+              "sequence",
+              "package_slug",
+              "adapter",
+              "ubuntu_workflow",
+              "agi_workflow",
+              "test_scope",
+              "test_scope_sha256",
+              "timeout_minutes",
+          }:
+              raise SystemExit("dispatch plan lane schema is not closed")
+          expected = {
+              "ubuntu_workflow": ".github/workflows/test-libkrun.yml",
+              "agi_workflow": ".github/workflows/agi-libkrun-validation.yml",
+          }
+          for lane, expected_path in expected.items():
+              planned = dispatch[lane]
+              if set(planned) != {"path", "sha256"}:
+                  raise SystemExit(f"dispatch plan {lane} record is not closed")
+              if planned["path"] != expected_path:
+                  raise SystemExit(f"dispatch plan selected the wrong {lane} path")
+              dispatcher_path = Path("dispatcher", expected_path)
+              dispatcher_digest = hashlib.sha256(
+                  dispatcher_path.read_bytes()
+              ).hexdigest()
+              if planned["sha256"] != dispatcher_digest:
+                  raise SystemExit(
+                      f"planned {lane} digest does not bind the executed bytes"
+                  )
+          PY
+
+      - name: Export validated canonical operator outputs
+        id: outputs
+        env:
+          PLAN_PATH: ${{ runner.temp }}/agi-dispatch-plan.json
+          REVIEWED_COMMIT_SHA: ${{ inputs.reviewed_commit_sha }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/agi-dispatch-venv/bin/python" - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path(os.environ["PLAN_PATH"])
+          text = path.read_text(encoding="ascii")
+          plan = json.loads(text)
+          canonical = json.dumps(
+              plan, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          ) + "\n"
+          if text != canonical:
+              raise SystemExit("dispatch plan is not canonical JSON")
+          if set(plan) != {
+              "cohort",
+              "dispatch",
+              "execution_lane",
+              "expected_os_delta",
+              "max_parallel",
+              "plan_sha256",
+              "publishable",
+              "reviewed_commit_sha",
+              "schema",
+              "upstream_repository",
+              "version",
+          }:
+              raise SystemExit("dispatch plan schema is not closed")
+          if plan["schema"] != "arm-dashboard-agi-dispatch-plan":
+              raise SystemExit("dispatch plan schema is unsupported")
+          if plan["reviewed_commit_sha"] != os.environ["REVIEWED_COMMIT_SHA"]:
+              raise SystemExit("dispatch plan selected the wrong commit")
+          if plan["publishable"] is not False or plan["max_parallel"] != 1:
+              raise SystemExit("dispatch plan is not serial and non-publishable")
+          expected_delta_reason = (
+              "The protected AGI lane intentionally runs Ubuntu 26.04 while the "
+              "hosted reference lane runs Ubuntu 24.04."
+          )
+          if plan["expected_os_delta"] != {
+              "status": "approved",
+              "reason": expected_delta_reason,
+          }:
+              raise SystemExit("dispatch plan has an unsupported OS-delta policy")
+          dispatch = plan["dispatch"]
+          if set(dispatch) != {
+              "sequence",
+              "package_slug",
+              "adapter",
+              "ubuntu_workflow",
+              "agi_workflow",
+              "test_scope",
+              "test_scope_sha256",
+              "timeout_minutes",
+          }:
+              raise SystemExit("dispatch plan lane schema changed after provenance")
+          values = {
+              "reviewed_commit_sha": plan["reviewed_commit_sha"],
+              "runner_group": "ecosystem-dashboard-agi",
+              "runner_label": (
+                  "agi-libkrun-"
+                  + plan["reviewed_commit_sha"]
+                  + "-r"
+                  + os.environ["GITHUB_RUN_ID"]
+                  + "-a"
+                  + os.environ["GITHUB_RUN_ATTEMPT"]
+              ),
+              "ubuntu_workflow_sha256": dispatch["ubuntu_workflow"]["sha256"],
+              "agi_workflow_sha256": dispatch["agi_workflow"]["sha256"],
+              "test_scope_sha256": dispatch["test_scope_sha256"],
+              "manifest_digest": plan["cohort"]["manifest_sha256"],
+              "cohort_id": "canary-001",
+              "plan_digest": plan["plan_sha256"],
+              "expected_os_delta_reason": expected_delta_reason,
+          }
+          patterns = {
+              "reviewed_commit_sha": r"[0-9a-f]{40}",
+              "runner_group": r"ecosystem-dashboard-agi",
+              "runner_label": r"agi-libkrun-[0-9a-f]{40}-r[1-9][0-9]*-a[1-9][0-9]*",
+              "ubuntu_workflow_sha256": r"[0-9a-f]{64}",
+              "agi_workflow_sha256": r"[0-9a-f]{64}",
+              "test_scope_sha256": r"[0-9a-f]{64}",
+              "manifest_digest": r"[0-9a-f]{64}",
+              "cohort_id": r"canary-001",
+              "plan_digest": r"[0-9a-f]{64}",
+              "expected_os_delta_reason": re.escape(expected_delta_reason),
+          }
+          for key, value in values.items():
+              if not isinstance(value, str) or re.fullmatch(patterns[key], value) is None:
+                  raise SystemExit(f"invalid canonical output {key}")
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="ascii", newline="\n") as stream:
+              for key in sorted(values):
+                  stream.write(f"{key}={values[key]}\n")
+          PY
+
+      - name: Publish one-job runner registration instructions
+        env:
+          COHORT_ID: ${{ steps.outputs.outputs.cohort_id }}
+          MANIFEST_DIGEST: ${{ steps.outputs.outputs.manifest_digest }}
+          PLAN_DIGEST: ${{ steps.outputs.outputs.plan_digest }}
+          REVIEWED_COMMIT_SHA: ${{ steps.outputs.outputs.reviewed_commit_sha }}
+          RUNNER_GROUP: ${{ steps.outputs.outputs.runner_group }}
+          RUNNER_LABEL: ${{ steps.outputs.outputs.runner_label }}
+          TEST_SCOPE_SHA256: ${{ steps.outputs.outputs.test_scope_sha256 }}
+          UBUNTU_WORKFLOW_SHA256: ${{ steps.outputs.outputs.ubuntu_workflow_sha256 }}
+          AGI_WORKFLOW_SHA256: ${{ steps.outputs.outputs.agi_workflow_sha256 }}
+          EXPECTED_OS_DELTA_REASON: ${{ steps.outputs.outputs.expected_os_delta_reason }}
+        run: |
+          {
+            echo "## Reviewed AGI cohort ready for operator registration"
+            echo "- Cohort: \`$COHORT_ID\`"
+            echo "- Reviewed commit: \`$REVIEWED_COMMIT_SHA\`"
+            echo "- Required protected runner group: \`$RUNNER_GROUP\`"
+            echo "- Required one-job runner label: \`$RUNNER_LABEL\`"
+            echo "- Ubuntu workflow digest: \`$UBUNTU_WORKFLOW_SHA256\`"
+            echo "- AGI workflow digest: \`$AGI_WORKFLOW_SHA256\`"
+            echo "- Shared test-scope digest: \`$TEST_SCOPE_SHA256\`"
+            echo "- Manifest digest: \`$MANIFEST_DIGEST\`"
+            echo "- Plan digest: \`$PLAN_DIGEST\`"
+            echo "- Approved OS delta: $EXPECTED_OS_DELTA_REASON"
+            echo
+            echo "Resolve the protected runner group's numeric ID and pass it to"
+            echo "the reviewed preparation script. Register exactly one ephemeral"
+            echo "runner with the label above, then retain the returned registration"
+            echo "ID, group ID, enrollment-receipt digest, host-identity digest, and"
+            echo "cleanup-certificate anchor outside the worker for finalization."
+            echo "This workflow does not create or expose a registration token."
+            echo "After the Ubuntu reference passes, the protected AGI job will queue"
+            echo "and will still require the agi-runner-pilot environment approval."
+            echo "AGI evidence remains non-publishable and no dashboard data is written."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ubuntu-reference:
+    name: Run Ubuntu 24.04 Arm reference at reviewed SHA
+    needs: plan
+    uses: ./.github/workflows/test-libkrun.yml
+    with:
+      reviewed_commit_sha: ${{ needs.plan.outputs.reviewed_commit_sha }}
+      workflow_digest: ${{ needs.plan.outputs.ubuntu_workflow_sha256 }}
+      test_scope_digest: ${{ needs.plan.outputs.test_scope_sha256 }}
+
+  agi-validation:
+    name: Queue protected AGI sidecar at reviewed SHA
+    needs:
+      - plan
+      - ubuntu-reference
+    uses: ./.github/workflows/agi-libkrun-validation.yml
+    with:
+      reviewed_commit_sha: ${{ needs.plan.outputs.reviewed_commit_sha }}
+      workflow_digest: ${{ needs.plan.outputs.agi_workflow_sha256 }}
+      test_scope_digest: ${{ needs.plan.outputs.test_scope_sha256 }}
+      manifest_digest: ${{ needs.plan.outputs.manifest_digest }}
+      plan_digest: ${{ needs.plan.outputs.plan_digest }}
+      cohort_id: ${{ needs.plan.outputs.cohort_id }}
+      expected_os_delta_reason: ${{ needs.plan.outputs.expected_os_delta_reason }}
+
+  verify-bindings:
+    name: Verify Ubuntu and AGI commit bindings
+    needs:
+      - plan
+      - ubuntu-reference
+      - agi-validation
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Verify lane identities, digests and canonical raw results
+        id: bundle
+        env:
+          BUNDLE_PATH: ${{ runner.temp }}/agi-comparison-input-bundle.json
+          AGI_REPOSITORY_SHA: ${{ needs.agi-validation.outputs.repository_sha }}
+          AGI_PUBLISHABLE: ${{ needs.agi-validation.outputs.publishable }}
+          AGI_JOB_NAME: ${{ needs.agi-validation.outputs.job_name }}
+          AGI_WORKFLOW_DIGEST: ${{ needs.agi-validation.outputs.workflow_digest }}
+          AGI_TEST_SCOPE_DIGEST: ${{ needs.agi-validation.outputs.test_scope_digest }}
+          AGI_TEST_STATUSES: ${{ needs.agi-validation.outputs.test_statuses }}
+          AGI_RAW_RESULT: ${{ needs.agi-validation.outputs.raw_result_json }}
+          AGI_RAW_RESULT_SHA256: ${{ needs.agi-validation.outputs.raw_result_sha256 }}
+          AGI_HOST_FACTS: ${{ needs.agi-validation.outputs.host_facts_json }}
+          AGI_HOST_FACTS_SHA256: ${{ needs.agi-validation.outputs.host_facts_sha256 }}
+          AGI_STARTED_AT: ${{ needs.agi-validation.outputs.started_at }}
+          AGI_COMPLETED_AT: ${{ needs.agi-validation.outputs.completed_at }}
+          AGI_COHORT_ID: ${{ needs.agi-validation.outputs.cohort_id }}
+          AGI_MANIFEST_DIGEST: ${{ needs.agi-validation.outputs.manifest_digest }}
+          AGI_PLAN_DIGEST: ${{ needs.agi-validation.outputs.plan_digest }}
+          AGI_RUN_ID: ${{ needs.agi-validation.outputs.run_id }}
+          AGI_RUN_ATTEMPT: ${{ needs.agi-validation.outputs.run_attempt }}
+          AGI_RUNNER_LABEL: ${{ needs.agi-validation.outputs.runner_label }}
+          AGI_EXPECTED_OS_DELTA_REASON: ${{ needs.agi-validation.outputs.expected_os_delta_reason }}
+          PLANNED_AGI_WORKFLOW_DIGEST: ${{ needs.plan.outputs.agi_workflow_sha256 }}
+          PLANNED_COHORT_ID: ${{ needs.plan.outputs.cohort_id }}
+          PLANNED_MANIFEST_DIGEST: ${{ needs.plan.outputs.manifest_digest }}
+          PLANNED_PLAN_DIGEST: ${{ needs.plan.outputs.plan_digest }}
+          PLANNED_REPOSITORY_SHA: ${{ needs.plan.outputs.reviewed_commit_sha }}
+          PLANNED_RUNNER_GROUP: ${{ needs.plan.outputs.runner_group }}
+          PLANNED_RUNNER_LABEL: ${{ needs.plan.outputs.runner_label }}
+          PLANNED_EXPECTED_OS_DELTA_REASON: ${{ needs.plan.outputs.expected_os_delta_reason }}
+          PLANNED_TEST_SCOPE_DIGEST: ${{ needs.plan.outputs.test_scope_sha256 }}
+          PLANNED_UBUNTU_WORKFLOW_DIGEST: ${{ needs.plan.outputs.ubuntu_workflow_sha256 }}
+          UBUNTU_REPOSITORY_SHA: ${{ needs.ubuntu-reference.outputs.repository_sha }}
+          UBUNTU_JOB_NAME: ${{ needs.ubuntu-reference.outputs.job_name }}
+          UBUNTU_WORKFLOW_DIGEST: ${{ needs.ubuntu-reference.outputs.workflow_digest }}
+          UBUNTU_TEST_SCOPE_DIGEST: ${{ needs.ubuntu-reference.outputs.test_scope_digest }}
+          UBUNTU_TEST_STATUSES: ${{ needs.ubuntu-reference.outputs.test_statuses }}
+          UBUNTU_RAW_RESULT: ${{ needs.ubuntu-reference.outputs.raw_result_json }}
+          UBUNTU_RAW_RESULT_SHA256: ${{ needs.ubuntu-reference.outputs.raw_result_sha256 }}
+          UBUNTU_STARTED_AT: ${{ needs.ubuntu-reference.outputs.started_at }}
+          UBUNTU_COMPLETED_AT: ${{ needs.ubuntu-reference.outputs.completed_at }}
+          UBUNTU_RUN_ID: ${{ needs.ubuntu-reference.outputs.run_id }}
+          UBUNTU_RUN_ATTEMPT: ${{ needs.ubuntu-reference.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$UBUNTU_REPOSITORY_SHA" = "$PLANNED_REPOSITORY_SHA"
+          test "$AGI_REPOSITORY_SHA" = "$PLANNED_REPOSITORY_SHA"
+          test "$UBUNTU_JOB_NAME" = ubuntu-libkrun
+          test "$AGI_JOB_NAME" = agi-libkrun
+          test "$UBUNTU_WORKFLOW_DIGEST" = "$PLANNED_UBUNTU_WORKFLOW_DIGEST"
+          test "$AGI_WORKFLOW_DIGEST" = "$PLANNED_AGI_WORKFLOW_DIGEST"
+          test "$UBUNTU_TEST_SCOPE_DIGEST" = "$PLANNED_TEST_SCOPE_DIGEST"
+          test "$AGI_TEST_SCOPE_DIGEST" = "$PLANNED_TEST_SCOPE_DIGEST"
+          test "$AGI_COHORT_ID" = "$PLANNED_COHORT_ID"
+          test "$AGI_MANIFEST_DIGEST" = "$PLANNED_MANIFEST_DIGEST"
+          test "$AGI_PLAN_DIGEST" = "$PLANNED_PLAN_DIGEST"
+          test "$AGI_RUN_ID" = "$GITHUB_RUN_ID"
+          test "$AGI_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$AGI_RUNNER_LABEL" = "$PLANNED_RUNNER_LABEL"
+          test "$AGI_EXPECTED_OS_DELTA_REASON" = \
+            "$PLANNED_EXPECTED_OS_DELTA_REASON"
+          test "$UBUNTU_RUN_ID" = "$GITHUB_RUN_ID"
+          test "$UBUNTU_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$AGI_PUBLISHABLE" = false
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          expected_status_keys = {f"test{ordinal}" for ordinal in range(1, 7)}
+
+          def reject_duplicate_keys(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise SystemExit(f"duplicate JSON key: {key}")
+                  result[key] = value
+              return result
+
+          lane_results = {}
+          for lane in ("UBUNTU", "AGI"):
+              raw = os.environ[f"{lane}_RAW_RESULT"]
+              wrapper = json.loads(raw, object_pairs_hook=reject_duplicate_keys)
+              canonical_raw = json.dumps(
+                  wrapper, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+              )
+              if raw != canonical_raw:
+                  raise SystemExit(f"{lane} raw result is not canonical JSON")
+              observed_raw_digest = hashlib.sha256(
+                  (raw + "\n").encode("ascii")
+              ).hexdigest()
+              if observed_raw_digest != os.environ[f"{lane}_RAW_RESULT_SHA256"]:
+                  raise SystemExit(f"{lane} raw-result digest does not match its bytes")
+              if set(wrapper) != {"schema", "version", "result"}:
+                  raise SystemExit(f"{lane} raw result wrapper is not closed")
+              if wrapper["schema"] != "arm-dashboard-package-comparison-result" \
+                      or wrapper["version"] != 1:
+                  raise SystemExit(f"{lane} raw result schema is unsupported")
+              result = wrapper["result"]
+              statuses = result.get("test_statuses")
+              if not isinstance(statuses, dict) or set(statuses) != expected_status_keys:
+                  raise SystemExit(f"{lane} raw result lacks six exact statuses")
+              expected_statuses = json.loads(os.environ[f"{lane}_TEST_STATUSES"])
+              if statuses != expected_statuses:
+                  raise SystemExit(f"{lane} status output contradicts raw evidence")
+              if result["repository_sha"] != os.environ[f"{lane}_REPOSITORY_SHA"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong repository SHA")
+              if result["job_name"] != os.environ[f"{lane}_JOB_NAME"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong job identity")
+              if result["workflow_digest"] != \
+                      os.environ[f"{lane}_WORKFLOW_DIGEST"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong workflow digest")
+              if result["test_scope_digest"] != \
+                      os.environ[f"{lane}_TEST_SCOPE_DIGEST"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong test-scope digest")
+              if result["timestamp"] != os.environ[f"{lane}_COMPLETED_AT"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong completion time")
+              if result["run_id"] != os.environ[f"{lane}_RUN_ID"] or \
+                      result["run_attempt"] != os.environ[f"{lane}_RUN_ATTEMPT"]:
+                  raise SystemExit(f"{lane} raw result uses the wrong run identity")
+              if result["run_id"] != os.environ["GITHUB_RUN_ID"] or \
+                      result["run_attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]:
+                  raise SystemExit(f"{lane} raw result is from another workflow run")
+              lane_results[lane.lower()] = wrapper
+
+          host_wrapper = json.loads(
+              os.environ["AGI_HOST_FACTS"], object_pairs_hook=reject_duplicate_keys
+          )
+          if set(host_wrapper) != {"schema", "version", "facts"}:
+              raise SystemExit("AGI host-facts wrapper is not closed")
+          if host_wrapper["schema"] != "arm-dashboard-agi-host-facts" or \
+                  host_wrapper["version"] != 1:
+              raise SystemExit("AGI host-facts schema is unsupported")
+          facts = host_wrapper["facts"]
+          if set(facts) != {
+              "execution_lane",
+              "os",
+              "kernel",
+              "cpu",
+              "runner",
+              "started_at",
+              "completed_at",
+              "infrastructure_status",
+              "expected_os_delta",
+          }:
+              raise SystemExit("AGI host facts are not a closed schema")
+          if facts["execution_lane"] != "agi-ubuntu-26.04" or \
+                  facts["os"] != {"id": "ubuntu", "version_id": "26.04"}:
+              raise SystemExit("AGI host facts identify the wrong execution lane")
+          if set(facts["kernel"]) != {"release", "architecture"} or \
+                  facts["kernel"]["architecture"] != "aarch64" or \
+                  not facts["kernel"]["release"]:
+              raise SystemExit("AGI kernel facts are incomplete")
+          if set(facts["cpu"]) != {"architecture", "model_name"} or \
+                  facts["cpu"]["architecture"] != "aarch64" or \
+                  not facts["cpu"]["model_name"]:
+              raise SystemExit("AGI CPU facts are incomplete")
+          expected_runner = os.environ["PLANNED_RUNNER_LABEL"]
+          if facts["runner"] != {
+              "name": expected_runner,
+              "label": expected_runner,
+              "ephemeral": True,
+          } or os.environ["AGI_RUNNER_LABEL"] != expected_runner:
+              raise SystemExit("AGI host facts use the wrong runner identity")
+          if facts["started_at"] != os.environ["AGI_STARTED_AT"] or \
+                  facts["completed_at"] != os.environ["AGI_COMPLETED_AT"]:
+              raise SystemExit("AGI host facts use untrusted lane timestamps")
+          agi_result = lane_results["agi"]["result"]
+          if agi_result["timestamp"] != facts["completed_at"]:
+              raise SystemExit("AGI package result and host facts disagree on completion")
+          if facts["infrastructure_status"] != "passed":
+              raise SystemExit("AGI host infrastructure did not pass")
+          delta = facts["expected_os_delta"]
+          if delta != {
+              "status": "approved",
+              "reason": os.environ["PLANNED_EXPECTED_OS_DELTA_REASON"],
+          }:
+              raise SystemExit("AGI expected OS delta is not explicitly approved")
+          canonical_host = json.dumps(
+              host_wrapper, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          if canonical_host != os.environ["AGI_HOST_FACTS"]:
+              raise SystemExit("AGI host facts are not canonical JSON")
+          observed_host_digest = hashlib.sha256(
+              (canonical_host + "\n").encode("ascii")
+          ).hexdigest()
+          if observed_host_digest != os.environ["AGI_HOST_FACTS_SHA256"]:
+              raise SystemExit("AGI host-facts digest does not match its bytes")
+
+          bundle = {
+              "schema": "arm-dashboard-agi-comparison-input-bundle",
+              "version": 1,
+              "publishable": False,
+              "run": {
+                  "id": os.environ["GITHUB_RUN_ID"],
+                  "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              },
+              "plan": {
+                  "upstream_repository": os.environ["GITHUB_REPOSITORY"],
+                  "reviewed_commit_sha": os.environ["PLANNED_REPOSITORY_SHA"],
+                  "cohort_id": os.environ["PLANNED_COHORT_ID"],
+                  "runner_group": os.environ["PLANNED_RUNNER_GROUP"],
+                  "runner_label": os.environ["PLANNED_RUNNER_LABEL"],
+                  "expected_os_delta_reason": os.environ[
+                      "PLANNED_EXPECTED_OS_DELTA_REASON"
+                  ],
+                  "ubuntu_job_name": os.environ["UBUNTU_JOB_NAME"],
+                  "agi_job_name": os.environ["AGI_JOB_NAME"],
+                  "ubuntu_workflow_sha256": os.environ[
+                      "PLANNED_UBUNTU_WORKFLOW_DIGEST"
+                  ],
+                  "agi_workflow_sha256": os.environ[
+                      "PLANNED_AGI_WORKFLOW_DIGEST"
+                  ],
+                  "test_scope_sha256": os.environ["PLANNED_TEST_SCOPE_DIGEST"],
+                  "manifest_sha256": os.environ["PLANNED_MANIFEST_DIGEST"],
+                  "plan_sha256": os.environ["PLANNED_PLAN_DIGEST"],
+              },
+              "evidence_window": {
+                  "ubuntu": {
+                      "started_at": os.environ["UBUNTU_STARTED_AT"],
+                      "completed_at": os.environ["UBUNTU_COMPLETED_AT"],
+                  },
+                  "agi": {
+                      "started_at": os.environ["AGI_STARTED_AT"],
+                      "completed_at": os.environ["AGI_COMPLETED_AT"],
+                  },
+              },
+              "inputs": {
+                  "ubuntu_raw_result": lane_results["ubuntu"],
+                  "agi_raw_result": lane_results["agi"],
+                  "agi_host_facts": host_wrapper,
+              },
+          }
+          if set(bundle) != {
+              "schema",
+              "version",
+              "publishable",
+              "run",
+              "plan",
+              "evidence_window",
+              "inputs",
+          } or set(bundle["run"]) != {"id", "attempt"} or \
+                  set(bundle["plan"]) != {
+                      "upstream_repository",
+                      "reviewed_commit_sha",
+                      "cohort_id",
+                      "runner_group",
+                      "runner_label",
+                      "expected_os_delta_reason",
+                      "ubuntu_job_name",
+                      "agi_job_name",
+                      "ubuntu_workflow_sha256",
+                      "agi_workflow_sha256",
+                      "test_scope_sha256",
+                      "manifest_sha256",
+                      "plan_sha256",
+                  } or set(bundle["evidence_window"]) != {"ubuntu", "agi"} or \
+                  any(
+                      set(window) != {"started_at", "completed_at"}
+                      for window in bundle["evidence_window"].values()
+                  ) or set(bundle["inputs"]) != {
+                      "ubuntu_raw_result",
+                      "agi_raw_result",
+                      "agi_host_facts",
+                  }:
+              raise SystemExit("comparison-input bundle schema is not closed")
+          canonical_bundle = json.dumps(
+              bundle, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          bundle_bytes = (canonical_bundle + "\n").encode("ascii")
+          bundle_path = Path(os.environ["BUNDLE_PATH"])
+          bundle_path.write_bytes(bundle_bytes)
+          bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()
+          bundle_path.with_suffix(".json.sha256").write_text(
+              f"{bundle_digest}  {bundle_path.name}\n",
+              encoding="ascii",
+              newline="\n",
+          )
+          with Path(os.environ["GITHUB_OUTPUT"]).open(
+              "a", encoding="ascii", newline="\n"
+          ) as stream:
+              stream.write(f"bundle_sha256={bundle_digest}\n")
+          PY
+          {
+            echo "## Bounded AGI comparison inputs complete"
+            echo "Both lanes tested \`$PLANNED_REPOSITORY_SHA\`."
+            echo "Each lane emitted an exact six-status canonical raw result."
+            echo "The AGI lane emitted closed, digest-bound trusted host facts."
+            echo "Comparison-input bundle SHA-256: \`$(cut -d ' ' -f1 "$BUNDLE_PATH.sha256")\`."
+            echo "The AGI result is sidecar evidence only and is not publishable."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload canonical comparison-input bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agi-comparison-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/agi-comparison-input-bundle.json
+            ${{ runner.temp }}/agi-comparison-input-bundle.json.sha256
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+          include-hidden-files: false

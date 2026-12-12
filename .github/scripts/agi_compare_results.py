@@ -12,9 +12,9 @@ import argparse
 import json
 import os
 import re
+import secrets
 import stat
 import sys
-import tempfile
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +24,7 @@ from typing import Any, Mapping, Sequence
 PACKAGE_RESULT_SCHEMA = "arm-dashboard-package-comparison-result"
 AGI_SIDECAR_SCHEMA = "arm-dashboard-agi-sidecar-result"
 COMPARISON_SCHEMA = "arm-dashboard-agi-comparison"
+COMPARISON_BINDING_SCHEMA = "arm-dashboard-agi-comparison-binding"
 SCHEMA_VERSION = 1
 CONTRACT_VERSION = "2.0"
 MAX_INPUT_BYTES = 1_048_576
@@ -315,6 +316,28 @@ def parse_json_bytes(raw: bytes, label: str) -> object:
 
 
 def load_json(path: Path, label: str) -> object:
+    raw_path = os.fspath(path)
+    if not raw_path or "\x00" in raw_path:
+        raise ComparisonError(f"{label} path is invalid")
+    safe_path = Path(os.path.abspath(raw_path))
+    current = Path(safe_path.anchor)
+    for component in safe_path.parts[1:-1]:
+        current /= component
+        try:
+            ancestor_status = os.lstat(current)
+        except OSError as error:
+            raise ComparisonError(
+                f"cannot inspect {label} parent directory"
+            ) from error
+        if stat.S_ISLNK(ancestor_status.st_mode):
+            raise ComparisonError(
+                f"{label} parent directories must not be symlinks"
+            )
+        if not stat.S_ISDIR(ancestor_status.st_mode):
+            raise ComparisonError(
+                f"{label} parent path must contain only directories"
+            )
+    path = safe_path
     try:
         path_status = os.lstat(path)
     except OSError as error:
@@ -781,9 +804,15 @@ def _result_signature(result: Mapping[str, Any]) -> tuple[object, ...]:
         result["tests_passed"],
         result["tests_failed"],
         result["tests_skipped"],
-        tuple(result["test_statuses"][f"test{ordinal}"] for ordinal in range(1, 7)),
+        result["duration_seconds"],
+        tuple(
+            result["test_statuses"][f"test{ordinal}"]
+            for ordinal in range(1, 7)
+        ),
         result["regression_status"],
         result["regression_decision"],
+        result["regression_result"],
+        result["regression_comparison"],
         result["regression_current_version"],
         result["regression_latest_version"],
         result["regression_next_installed_version"],
@@ -804,11 +833,14 @@ def _trusted_expectations(
     runner_identity: object,
     ubuntu_run_id: object,
     ubuntu_run_attempt: object,
+    ubuntu_job_name: object,
     agi_run_id: object,
     agi_run_attempt: object,
+    agi_job_name: object,
     evidence_not_before: object,
     evidence_not_after: object,
     cleanup_certificate_digest: object,
+    agi_evidence_digest: object,
     approved_os_delta_reasons: object,
 ) -> dict[str, Any]:
     runner = _text(runner_identity, "expected runner identity", maximum=200)
@@ -828,11 +860,28 @@ def _trusted_expectations(
     trusted_agi_run_attempt = _canonical_decimal(
         agi_run_attempt, "expected AGI run attempt"
     )
-    if (trusted_ubuntu_run_id, trusted_ubuntu_run_attempt) == (
+    trusted_ubuntu_job_name = _text(
+        ubuntu_job_name, "expected Ubuntu job name", maximum=300
+    )
+    trusted_agi_job_name = _text(
+        agi_job_name, "expected AGI job name", maximum=300
+    )
+    if trusted_ubuntu_job_name == trusted_agi_job_name:
+        raise ComparisonError("trusted Ubuntu and AGI job names must be distinct")
+    ubuntu_lane_identity = (
+        trusted_ubuntu_run_id,
+        trusted_ubuntu_run_attempt,
+        trusted_ubuntu_job_name,
+    )
+    agi_lane_identity = (
         trusted_agi_run_id,
         trusted_agi_run_attempt,
-    ):
-        raise ComparisonError("trusted Ubuntu and AGI run identities must be distinct")
+        trusted_agi_job_name,
+    )
+    if ubuntu_lane_identity == agi_lane_identity:
+        raise ComparisonError(
+            "trusted Ubuntu and AGI lane identities must be distinct"
+        )
     return {
         "repository_sha": _digest(
             repository_sha, "expected repository SHA", sha1=True
@@ -852,13 +901,19 @@ def _trusted_expectations(
         "runner_identity": runner,
         "ubuntu_run_id": trusted_ubuntu_run_id,
         "ubuntu_run_attempt": trusted_ubuntu_run_attempt,
+        "ubuntu_job_name": trusted_ubuntu_job_name,
         "agi_run_id": trusted_agi_run_id,
         "agi_run_attempt": trusted_agi_run_attempt,
+        "agi_job_name": trusted_agi_job_name,
         "evidence_not_before": not_before,
         "evidence_not_after": not_after,
         "cleanup_certificate_digest": _digest(
             cleanup_certificate_digest,
             "expected cleanup-certificate digest",
+        ),
+        "agi_evidence_digest": _digest(
+            agi_evidence_digest,
+            "expected AGI evidence digest",
         ),
         "approved_os_delta_reasons": _approved_delta_allowlist(
             approved_os_delta_reasons
@@ -908,9 +963,15 @@ def _require_trusted_identity(
         raise ComparisonError(
             "AGI runner identity does not match the trusted expected value"
         )
-    for lane, result, run_id_key, run_attempt_key in (
-        ("Ubuntu", ubuntu, "ubuntu_run_id", "ubuntu_run_attempt"),
-        ("AGI", agi, "agi_run_id", "agi_run_attempt"),
+    for lane, result, run_id_key, run_attempt_key, job_name_key in (
+        (
+            "Ubuntu",
+            ubuntu,
+            "ubuntu_run_id",
+            "ubuntu_run_attempt",
+            "ubuntu_job_name",
+        ),
+        ("AGI", agi, "agi_run_id", "agi_run_attempt", "agi_job_name"),
     ):
         if result["run_id"] != expected[run_id_key]:
             raise ComparisonError(
@@ -919,6 +980,10 @@ def _require_trusted_identity(
         if result["run_attempt"] != expected[run_attempt_key]:
             raise ComparisonError(
                 f"{lane} run attempt does not match the trusted expected value"
+            )
+        if result["job_name"] != expected[job_name_key]:
+            raise ComparisonError(
+                f"{lane} job name does not match the trusted expected value"
             )
         _, timestamp = _utc_timestamp(
             result["timestamp"], f"{lane} result.timestamp"
@@ -979,11 +1044,14 @@ def compare_results(
     expected_runner_identity: object,
     expected_ubuntu_run_id: object,
     expected_ubuntu_run_attempt: object,
+    expected_ubuntu_job_name: object,
     expected_agi_run_id: object,
     expected_agi_run_attempt: object,
+    expected_agi_job_name: object,
     evidence_not_before: object,
     evidence_not_after: object,
     expected_cleanup_certificate_sha256: object,
+    expected_agi_evidence_sha256: object,
     approved_os_delta_reasons: object,
 ) -> dict[str, Any]:
     expected = _trusted_expectations(
@@ -995,11 +1063,14 @@ def compare_results(
         runner_identity=expected_runner_identity,
         ubuntu_run_id=expected_ubuntu_run_id,
         ubuntu_run_attempt=expected_ubuntu_run_attempt,
+        ubuntu_job_name=expected_ubuntu_job_name,
         agi_run_id=expected_agi_run_id,
         agi_run_attempt=expected_agi_run_attempt,
+        agi_job_name=expected_agi_job_name,
         evidence_not_before=evidence_not_before,
         evidence_not_after=evidence_not_after,
         cleanup_certificate_digest=expected_cleanup_certificate_sha256,
+        agi_evidence_digest=expected_agi_evidence_sha256,
         approved_os_delta_reasons=approved_os_delta_reasons,
     )
     ubuntu = validate_ubuntu_input(ubuntu_payload)
@@ -1062,6 +1133,7 @@ def compare_results(
     return {
         "schema": COMPARISON_SCHEMA,
         "version": SCHEMA_VERSION,
+        "publishable": False,
         "classification": classification,
         "identity": {
             "ubuntu": {
@@ -1081,6 +1153,38 @@ def compare_results(
                 "cohort_id": attestation["cohort"]["id"],
             },
         },
+        "binding": {
+            "schema": COMPARISON_BINDING_SCHEMA,
+            "version": SCHEMA_VERSION,
+            "repository_sha": expected["repository_sha"],
+            "test_scope_digest": expected["test_scope_digest"],
+            "cohort_manifest_digest": expected["cohort_manifest_digest"],
+            "runner_identity": expected["runner_identity"],
+            "ubuntu": {
+                "run_id": expected["ubuntu_run_id"],
+                "run_attempt": expected["ubuntu_run_attempt"],
+                "job_name": expected["ubuntu_job_name"],
+                "workflow_digest": expected["ubuntu_workflow_digest"],
+            },
+            "agi": {
+                "run_id": expected["agi_run_id"],
+                "run_attempt": expected["agi_run_attempt"],
+                "job_name": expected["agi_job_name"],
+                "workflow_digest": expected["agi_workflow_digest"],
+                "evidence_sha256": expected["agi_evidence_digest"],
+            },
+            "cleanup_certificate_sha256": expected[
+                "cleanup_certificate_digest"
+            ],
+            "evidence_window": {
+                "not_before": expected["evidence_not_before"].strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                "not_after": expected["evidence_not_after"].strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            },
+        },
         "reasons": reasons,
     }
 
@@ -1089,40 +1193,152 @@ def canonical_json(payload: object) -> str:
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
-def _atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def _reject_output_path_traversal(path: Path, label: str) -> Path:
+    raw_path = os.fspath(path)
+    if not raw_path or "\x00" in raw_path:
+        raise ComparisonError(f"{label} path is invalid")
+    if ".." in Path(raw_path).parts:
+        raise ComparisonError(f"{label} path traversal is not accepted")
+    absolute = Path(os.path.abspath(raw_path))
+    if absolute.name in {"", ".", ".."}:
+        raise ComparisonError(f"{label} path must name a file")
+    return absolute
+
+
+def _reject_output_symlink_ancestors(path: Path) -> None:
+    current = Path(path.anchor)
+    for component in path.parts[1:-1]:
+        current /= component
+        try:
+            status = os.lstat(current)
+        except OSError as error:
+            raise ComparisonError("cannot inspect output parent directory") from error
+        if stat.S_ISLNK(status.st_mode):
+            raise ComparisonError("output parent directories must not be symlinks")
+        if not stat.S_ISDIR(status.st_mode):
+            raise ComparisonError("output parent path must contain only directories")
+
+
+def _open_output_directory(path: Path) -> tuple[int, os.stat_result]:
+    safe_parent = _reject_output_path_traversal(path, "output directory")
+    _reject_output_symlink_ancestors(safe_parent / "placeholder")
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+        path_status = os.lstat(safe_parent)
+    except OSError as error:
+        raise ComparisonError("cannot inspect output directory safely") from error
+    if not stat.S_ISDIR(path_status.st_mode) or stat.S_ISLNK(path_status.st_mode):
+        raise ComparisonError("output parent must be a non-symlink directory")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(safe_parent, flags)
+    except OSError as error:
+        raise ComparisonError("cannot open output directory safely") from error
+    opened_status = os.fstat(descriptor)
+    stable_fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid")
+    if (
+        not stat.S_ISDIR(opened_status.st_mode)
+        or tuple(getattr(path_status, field) for field in stable_fields)
+        != tuple(getattr(opened_status, field) for field in stable_fields)
+    ):
+        os.close(descriptor)
+        raise ComparisonError("output directory changed while it was being opened")
+    return descriptor, opened_status
+
+
+def _atomic_write(path: Path, content: str) -> None:
+    safe_path = _reject_output_path_traversal(path, "output")
+    directory_descriptor, initial_directory_status = _open_output_directory(
+        safe_path.parent
+    )
+    temporary_name = f".{safe_path.name}.{secrets.token_hex(16)}.tmp"
+    file_descriptor: int | None = None
+    temporary_created = False
+    try:
+        try:
+            os.stat(
+                safe_path.name,
+                dir_fd=directory_descriptor,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            pass
+        else:
+            raise ComparisonError("output destination already exists")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_descriptor = os.open(
+            temporary_name,
+            flags,
+            0o600,
+            dir_fd=directory_descriptor,
+        )
+        temporary_created = True
+        with os.fdopen(
+            file_descriptor, "w", encoding="utf-8", newline="\n"
+        ) as stream:
+            file_descriptor = None
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary_name, path)
-    except BaseException:
+        stable_fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid")
+        final_directory_status = os.fstat(directory_descriptor)
+        if tuple(
+            getattr(initial_directory_status, field) for field in stable_fields
+        ) != tuple(
+            getattr(final_directory_status, field) for field in stable_fields
+        ):
+            raise ComparisonError("output directory changed during write")
         try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
-            pass
-        raise
-
-
-def _output_candidates(arguments: Sequence[str]) -> list[Path]:
-    candidates: list[Path] = []
-    for index, argument in enumerate(arguments):
-        if argument == "--output":
-            if index + 1 < len(arguments) and not arguments[index + 1].startswith("-"):
-                candidates.append(Path(arguments[index + 1]))
-        elif argument.startswith("--output=") and argument != "--output=":
-            candidates.append(Path(argument.split("=", 1)[1]))
-    return candidates
-
-
-def _remove_outputs(paths: Sequence[Path]) -> None:
-    for path in paths:
-        try:
-            path.unlink(missing_ok=True)
+            final_path_status = os.lstat(safe_path.parent)
         except OSError as error:
-            raise ComparisonError(f"cannot remove stale output {path}: {error}") from error
+            raise ComparisonError("output directory changed during write") from error
+        if tuple(
+            getattr(initial_directory_status, field) for field in stable_fields
+        ) != tuple(
+            getattr(final_path_status, field) for field in stable_fields
+        ):
+            raise ComparisonError("output directory changed during write")
+        try:
+            os.link(
+                temporary_name,
+                safe_path.name,
+                src_dir_fd=directory_descriptor,
+                dst_dir_fd=directory_descriptor,
+                follow_symlinks=False,
+            )
+        except FileExistsError as error:
+            raise ComparisonError("output destination already exists") from error
+        except OSError as error:
+            raise ComparisonError("cannot publish output without clobbering") from error
+    finally:
+        if file_descriptor is not None:
+            os.close(file_descriptor)
+        if temporary_created:
+            try:
+                os.unlink(temporary_name, dir_fd=directory_descriptor)
+            except FileNotFoundError:
+                pass
+        os.close(directory_descriptor)
+
+
+class _FailClosedArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ComparisonError("command-line arguments failed validation")
+
+
+class _StoreOnce(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            raise ComparisonError(f"{option_string or self.dest} may appear only once")
+        setattr(namespace, self.dest, values)
 
 
 def _emit_error(error: BaseException) -> None:
@@ -1140,17 +1356,10 @@ def _emit_error(error: BaseException) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_arguments = list(sys.argv[1:] if argv is None else argv)
-    output_candidates = _output_candidates(raw_arguments)
-    try:
-        _remove_outputs(output_candidates)
-    except ComparisonError as error:
-        _emit_error(error)
-        return 2
-
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = _FailClosedArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("ubuntu_result", type=Path)
     parser.add_argument("agi_result", type=Path)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--output", type=Path, action=_StoreOnce)
     parser.add_argument("--expected-repository-sha", required=True)
     parser.add_argument("--expected-ubuntu-workflow-digest", required=True)
     parser.add_argument("--expected-agi-workflow-digest", required=True)
@@ -1159,19 +1368,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--expected-runner-identity", required=True)
     parser.add_argument("--expected-ubuntu-run-id", required=True)
     parser.add_argument("--expected-ubuntu-run-attempt", required=True)
+    parser.add_argument("--expected-ubuntu-job-name", required=True)
     parser.add_argument("--expected-agi-run-id", required=True)
     parser.add_argument("--expected-agi-run-attempt", required=True)
+    parser.add_argument("--expected-agi-job-name", required=True)
     parser.add_argument("--evidence-not-before", required=True)
     parser.add_argument("--evidence-not-after", required=True)
     parser.add_argument("--expected-cleanup-certificate-sha256", required=True)
+    parser.add_argument("--expected-agi-evidence-sha256", required=True)
     parser.add_argument(
         "--approved-os-delta-reason",
         action="append",
         default=[],
         help="exact externally approved OS-delta reason; may be repeated",
     )
-    arguments = parser.parse_args(raw_arguments)
     try:
+        arguments = parser.parse_args(raw_arguments)
         comparison = compare_results(
             load_json(arguments.ubuntu_result, "Ubuntu result"),
             load_json(arguments.agi_result, "AGI sidecar result"),
@@ -1187,12 +1399,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_runner_identity=arguments.expected_runner_identity,
             expected_ubuntu_run_id=arguments.expected_ubuntu_run_id,
             expected_ubuntu_run_attempt=arguments.expected_ubuntu_run_attempt,
+            expected_ubuntu_job_name=arguments.expected_ubuntu_job_name,
             expected_agi_run_id=arguments.expected_agi_run_id,
             expected_agi_run_attempt=arguments.expected_agi_run_attempt,
+            expected_agi_job_name=arguments.expected_agi_job_name,
             evidence_not_before=arguments.evidence_not_before,
             evidence_not_after=arguments.evidence_not_after,
             expected_cleanup_certificate_sha256=(
                 arguments.expected_cleanup_certificate_sha256
+            ),
+            expected_agi_evidence_sha256=(
+                arguments.expected_agi_evidence_sha256
             ),
             approved_os_delta_reasons=arguments.approved_os_delta_reason,
         )
@@ -1203,15 +1420,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _atomic_write(arguments.output, rendered)
         return 0
     except (ComparisonError, OSError) as error:
-        try:
-            _remove_outputs(output_candidates)
-        except ComparisonError as cleanup_error:
-            error = cleanup_error
         _emit_error(error)
         return 2
-    except BaseException:
-        _remove_outputs(output_candidates)
-        raise
 
 
 if __name__ == "__main__":
