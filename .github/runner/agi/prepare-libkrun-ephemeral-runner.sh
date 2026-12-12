@@ -1,0 +1,779 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+RUNNER_VERSION=2.338.2
+RUNNER_SHA256=670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945
+RUNNER_USER=github-runner-libkrun-control
+RUNNER_GROUP=github-runner-libkrun-control
+JOB_USER=github-runner-libkrun-job
+JOB_GROUP=github-runner-libkrun-job
+WORK_GROUP=github-runner-libkrun-work
+INSTALL_DIR=/opt/actions-runner-libkrun
+SERVICE=github-actions-runner-libkrun.service
+CLEANUP_SERVICE=github-actions-runner-libkrun-cleanup.service
+CLEANUP_HELPER=/usr/local/libexec/agi-libkrun-cleanup
+ATTESTER=/usr/local/libexec/agi-libkrun-cleanup-attester
+ADMISSION_HOOK=/usr/local/libexec/agi-libkrun-admission-hook.sh
+ADMISSION_CONFIG=/etc/agi-libkrun-admission.conf
+JOB_SANDBOX=/usr/local/libexec/agi-libkrun-sandbox-exec
+COMMAND_GUARD=/usr/local/libexec/agi-libkrun-command-guard
+SHARED_SERVICE=github-actions-runner-agi.service
+SHARED_DROPIN_DIR="/etc/systemd/system/$SHARED_SERVICE.d"
+SHARED_DROPIN="$SHARED_DROPIN_DIR/90-agi-libkrun-cleanup.conf"
+ORGANIZATION_URL=https://github.com/ArmDeveloperEcosystem
+RUNNER_GROUP_NAME=ecosystem-dashboard-agi
+EXPECTED_REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
+EXPECTED_WORKFLOW_REF=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main
+EXPECTED_REF=refs/heads/main
+EXPECTED_EVENT=workflow_dispatch
+EXPECTED_JOB=test-libkrun
+STATE_DIR=/var/lib/agi-libkrun-ephemeral
+EVIDENCE_ROOT=/var/lib/agi-libkrun-evidence
+LEGACY_CLEANUP_CERTIFICATE=/var/lib/agi-libkrun-last-cleanup
+LIFECYCLE_LOCK=/run/lock/agi-libkrun-lifecycle.lock
+EXPECTED_TOKEN_FILE=/run/agi-libkrun-registration-token
+MACHINE_ID_FILE=/etc/machine-id
+BOOT_ID_FILE=/proc/sys/kernel/random/boot_id
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# Resolve the reviewed repository layout before invoking Git as root.
+REPOSITORY_ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)
+LOCK_FILE="$SCRIPT_DIR/libkrun-packages.ubuntu-26.04.lock"
+TOKEN_FILE=${1:-}
+EPHEMERAL_LABEL=${2:-}
+EXPECTED_SHA=${3:-}
+EXPECTED_RUN_ID=${4:-}
+EXPECTED_RUN_ATTEMPT=${5:-}
+EXPECTED_PLAN_DIGEST=${6:-}
+EXPECTED_MANIFEST_DIGEST=${7:-}
+EXPECTED_WORKFLOW_DIGEST=${8:-}
+EXPECTED_TEST_SCOPE_DIGEST=${9:-}
+EXPECTED_RUNNER_GROUP_ID=${10:-}
+DOWNLOAD_DIR=
+ARCHIVE=
+RUNNER_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-arm64-${RUNNER_VERSION}.tar.gz"
+
+if [[ "$EUID" -ne 0 ]]; then
+  echo "Run this script as root from a reviewed commit." >&2
+  exit 1
+fi
+if [[ "$#" -ne 10 || "$TOKEN_FILE" != "$EXPECTED_TOKEN_FILE" || ! -s "$TOKEN_FILE" \
+  || ! -f "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
+  printf '%s\n' \
+    "Usage: $0 $EXPECTED_TOKEN_FILE agi-libkrun-<40-hex>-r<run-id>-a<attempt> <reviewed-commit-sha> \\" \
+    "  <github-run-id> <github-run-attempt> <plan-sha256> <manifest-sha256> \\" \
+    '  <workflow-sha256> <test-scope-sha256> <runner-group-id>' >&2
+  exit 1
+fi
+if [[ "$(stat -c %u "$TOKEN_FILE")" != 0 || "$(stat -c %a "$TOKEN_FILE")" != 600 ]]; then
+  echo "The registration-token file must be a root-owned regular file with mode 0600." >&2
+  exit 1
+fi
+
+cleanup_token() {
+  if [[ -e "$TOKEN_FILE" ]]; then
+    shred --remove "$TOKEN_FILE" 2>/dev/null || rm -f "$TOKEN_FILE"
+  fi
+  if [[ -n "$DOWNLOAD_DIR" && -d "$DOWNLOAD_DIR" ]]; then
+    rm -rf --one-file-system "$DOWNLOAD_DIR"
+  fi
+}
+trap cleanup_token EXIT
+
+if [[ ! "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+  echo "The reviewed commit must be a full lowercase 40-character Git SHA." >&2
+  exit 1
+fi
+if [[ ! "$EXPECTED_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+  echo "The expected GitHub run ID must be a positive decimal integer." >&2
+  exit 1
+fi
+if [[ ! "$EXPECTED_RUN_ATTEMPT" =~ ^[1-9][0-9]{0,5}$ ]]; then
+  echo "The expected GitHub run attempt must be a positive decimal integer." >&2
+  exit 1
+fi
+if [[ ! "$EXPECTED_RUNNER_GROUP_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+  echo "The protected runner group ID must be a positive decimal integer." >&2
+  exit 1
+fi
+if [[ ! "$EPHEMERAL_LABEL" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
+  || "$EPHEMERAL_LABEL" != "agi-libkrun-$EXPECTED_SHA-r$EXPECTED_RUN_ID-a$EXPECTED_RUN_ATTEMPT" ]]; then
+  echo "The ephemeral runner identity must bind the reviewed SHA, GitHub run ID and run attempt." >&2
+  exit 1
+fi
+for digest in \
+  "$EXPECTED_PLAN_DIGEST" "$EXPECTED_MANIFEST_DIGEST" \
+  "$EXPECTED_WORKFLOW_DIGEST" "$EXPECTED_TEST_SCOPE_DIGEST"; do
+  if [[ ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "Every expected plan, manifest, workflow and test-scope digest must be lowercase SHA-256." >&2
+    exit 1
+  fi
+done
+exec 9>"$LIFECYCLE_LOCK"
+if ! flock -w 30 9; then
+  echo "The AGI lifecycle lock remained busy for 30 seconds; refusing preparation." >&2
+  exit 1
+fi
+if [[ -e "$LEGACY_CLEANUP_CERTIFICATE" || -L "$LEGACY_CLEANUP_CERTIFICATE" ]]; then
+  echo "Legacy unretired cleanup evidence exists; refusing to erase or replace it." >&2
+  exit 1
+fi
+if [[ -e "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" ]]; then
+  if [[ ! -d "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" \
+    || "$(stat -c '%U:%G:%a' "$EVIDENCE_ROOT")" != root:root:711 ]]; then
+    echo "The AGI evidence root is not a trusted root-owned directory." >&2
+    exit 1
+  fi
+  shopt -s nullglob dotglob
+  evidence_entries=("$EVIDENCE_ROOT"/*)
+  shopt -u nullglob dotglob
+  if [[ "${#evidence_entries[@]}" -ne 0 ]]; then
+    echo "Unretired AGI lifecycle evidence exists; refusing a new preparation." >&2
+    exit 1
+  fi
+fi
+if [[ ! -r "$LOCK_FILE" ]]; then
+  echo "Package lock is missing: $LOCK_FILE" >&2
+  exit 1
+fi
+
+git_command=(git -c "safe.directory=$REPOSITORY_ROOT" -C "$REPOSITORY_ROOT")
+if [[ "$("${git_command[@]}" rev-parse HEAD)" != "$EXPECTED_SHA" ]]; then
+  echo "The local checkout is not the reviewed commit $EXPECTED_SHA." >&2
+  exit 1
+fi
+if ! "${git_command[@]}" diff --quiet || ! "${git_command[@]}" diff --cached --quiet; then
+  echo "The reviewed checkout contains tracked modifications." >&2
+  exit 1
+fi
+if [[ -n "$("${git_command[@]}" status --porcelain=v1 --untracked-files=all)" ]]; then
+  echo "The reviewed checkout contains untracked files." >&2
+  exit 1
+fi
+
+reviewed_paths=(
+  .github/runner/agi/attest-agi-cleanup.sh
+  .github/runner/agi/admit-libkrun-job.sh
+  .github/runner/agi/agi-libkrun-config-exec.c
+  .github/runner/agi/agi-libkrun-sandbox-exec.c
+  .github/runner/agi/agi-libkrun-command-guard.sh
+  .github/runner/agi/cleanup-libkrun-ephemeral-runner.sh
+  .github/runner/agi/finalize-libkrun-ephemeral-runner.sh
+  .github/runner/agi/libkrun-packages.ubuntu-26.04.lock
+  .github/runner/agi/libkrun-api-probe.py
+  .github/runner/agi/libkrun-consumer.c
+  .github/runner/agi/lease-libkrun-registration-token.sh
+  .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
+  .github/runner/agi/stage-libkrun-registration-token.py
+  .github/runner/agi/cohort-manifest.schema.json
+  .github/runner/agi/cohorts/canary-001.yml
+  .github/runner/agi/test-libkrun-runner-startup.sh
+  .github/runner/agi/test-libkrun-sandbox-capabilities.sh
+  .github/runner/agi/test-libkrun-systemd-namespace.sh
+  .github/runner/agi/test-verify-installed-packages.sh
+  .github/runner/agi/verify-installed-packages.sh
+  .github/scripts/agi_cohort_contract.py
+  .github/scripts/agi_compare_results.py
+  .github/scripts/agi_dispatch_plan.py
+  .github/scripts/agi_emit_evidence.py
+  .github/scripts/agi_operator_contract.py
+  .github/scripts/agi_workflow_inventory.py
+  .github/scripts/requirements-exact-run.txt
+  .github/workflows/agi-cohort-dispatch.yml
+  .github/workflows/agi-libkrun-validation.yml
+  .github/workflows/test-libkrun.yml
+)
+for reviewed_path in "${reviewed_paths[@]}"; do
+  expected_blob=$("${git_command[@]}" rev-parse "$EXPECTED_SHA:$reviewed_path")
+  actual_blob=$("${git_command[@]}" hash-object "$REPOSITORY_ROOT/$reviewed_path")
+  if [[ "$actual_blob" != "$expected_blob" ]]; then
+    echo "Reviewed source mismatch: $reviewed_path" >&2
+    exit 1
+  fi
+done
+bash "$SCRIPT_DIR/test-libkrun-runner-startup.sh"
+
+read_host_identity_digest() {
+  local machine_id boot_id digest
+  [[ -f "$MACHINE_ID_FILE" && ! -L "$MACHINE_ID_FILE" && -r "$MACHINE_ID_FILE" ]] \
+    || return 1
+  [[ -f "$BOOT_ID_FILE" && ! -L "$BOOT_ID_FILE" && -r "$BOOT_ID_FILE" ]] \
+    || return 1
+  machine_id=$(< "$MACHINE_ID_FILE")
+  boot_id=$(< "$BOOT_ID_FILE")
+  [[ "$machine_id" =~ ^[a-f0-9]{32}$ \
+    && "$boot_id" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]] \
+    || return 1
+  digest=$(printf 'machine_id=%s\nboot_id=%s\n' "$machine_id" "$boot_id" | sha256sum)
+  digest=${digest%%[[:space:]]*}
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s' "$digest"
+}
+
+HOST_IDENTITY_DIGEST=$(read_host_identity_digest) || {
+  echo "Unable to bind preparation to the current AGI host and boot." >&2
+  exit 1
+}
+
+# shellcheck source=/dev/null
+source /etc/os-release
+if [[ "$ID" != ubuntu || "$VERSION_ID" != 26.04 ]]; then
+  echo "Expected Ubuntu 26.04; found ${PRETTY_NAME:-unknown}." >&2
+  exit 1
+fi
+if [[ "$(dpkg --print-architecture)" != arm64 ]]; then
+  echo "Expected arm64 architecture." >&2
+  exit 1
+fi
+if systemctl is-active --quiet "$SERVICE" \
+  || id "$RUNNER_USER" >/dev/null 2>&1 \
+  || id "$JOB_USER" >/dev/null 2>&1 \
+  || getent group "$WORK_GROUP" >/dev/null \
+  || [[ -e "$INSTALL_DIR" || -e "$ATTESTER" || -e "$ADMISSION_CONFIG" ]]; then
+  echo "Ephemeral runner state already exists; run the reviewed cleanup first." >&2
+  exit 1
+fi
+if pgrep -u github-runner -f '/opt/actions-runner/bin/Runner.Worker' >/dev/null 2>&1; then
+  echo "The permanent runner is executing a job; refusing to continue." >&2
+  exit 1
+fi
+if ! systemctl is-active --quiet "$SHARED_SERVICE" \
+  || ! systemctl is-enabled --quiet "$SHARED_SERVICE"; then
+  echo "The permanent AGI runner must be active and enabled before preparation." >&2
+  exit 1
+fi
+shared_listener_count=$(pgrep -u github-runner -f '^/opt/actions-runner/bin/Runner.Listener run$' | wc -l)
+if [[ "$shared_listener_count" -ne 1 ]]; then
+  echo "Expected one permanent AGI runner listener; found $shared_listener_count." >&2
+  exit 1
+fi
+
+early_rollback() {
+  local rc=$?
+  if [[ $# -eq 1 ]]; then
+    rc=$1
+  fi
+  trap - ERR HUP INT TERM
+  systemctl disable "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
+  rm -f \
+    "/etc/systemd/system/$CLEANUP_SERVICE" \
+    "$CLEANUP_HELPER" \
+    "$ATTESTER" \
+    "$ADMISSION_HOOK" \
+    "$ADMISSION_CONFIG" \
+    "$COMMAND_GUARD" \
+    "$SHARED_DROPIN"
+  rmdir "$SHARED_DROPIN_DIR" >/dev/null 2>&1 || true
+  rm -rf --one-file-system "$STATE_DIR"
+  rmdir "$EVIDENCE_ROOT" >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  exit "$rc"
+}
+trap early_rollback ERR
+trap 'early_rollback 129' HUP
+trap 'early_rollback 130' INT
+trap 'early_rollback 143' TERM
+
+install -d -m 0755 -o root -g root /usr/local/libexec
+install -m 0755 -o root -g root \
+  "$SCRIPT_DIR/cleanup-libkrun-ephemeral-runner.sh" "$CLEANUP_HELPER"
+install -m 0755 -o root -g root \
+  "$SCRIPT_DIR/attest-agi-cleanup.sh" "$ATTESTER"
+install -m 0755 -o root -g root \
+  "$SCRIPT_DIR/admit-libkrun-job.sh" "$ADMISSION_HOOK"
+install -m 0755 -o root -g root \
+  "$SCRIPT_DIR/agi-libkrun-command-guard.sh" "$COMMAND_GUARD"
+install -d -m 0711 -o root -g root "$EVIDENCE_ROOT"
+cat > "/etc/systemd/system/$CLEANUP_SERVICE" <<EOF
+[Unit]
+Description=Cleanup one-job Arm AGI libkrun runner
+After=local-fs.target
+Before=$SHARED_SERVICE
+ConditionPathExists=$STATE_DIR
+
+[Service]
+Type=oneshot
+ExecStart=$CLEANUP_HELPER
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+install -d -m 0755 -o root -g root "$SHARED_DROPIN_DIR"
+cat > "$SHARED_DROPIN" <<EOF
+[Unit]
+Requires=$CLEANUP_SERVICE
+After=$CLEANUP_SERVICE
+EOF
+systemctl daemon-reload
+systemctl enable "$CLEANUP_SERVICE"
+
+install -d -m 0711 -o root -g root "$STATE_DIR"
+touch "$STATE_DIR/restart-shared-runner"
+chown root:root "$STATE_DIR/restart-shared-runner"
+chmod 0600 "$STATE_DIR/restart-shared-runner"
+on_error() {
+  local rc=$?
+  trap - ERR HUP INT TERM
+  flock -u 9 >/dev/null 2>&1 || true
+  exec 9>&-
+  systemctl start "$CLEANUP_SERVICE" || true
+  exit "$rc"
+}
+on_signal() {
+  local signal_number=$1
+  trap - ERR HUP INT TERM
+  flock -u 9 >/dev/null 2>&1 || true
+  exec 9>&-
+  systemctl start "$CLEANUP_SERVICE" || true
+  exit "$((128 + signal_number))"
+}
+trap on_error ERR
+trap 'on_signal 1' HUP
+trap 'on_signal 2' INT
+trap 'on_signal 15' TERM
+
+systemctl stop "$SHARED_SERVICE"
+
+mapfile -t packages < <(grep -Ev '^[[:space:]]*(#|$)' "$LOCK_FILE")
+if [[ "${#packages[@]}" -eq 0 ]]; then
+  echo "Package lock is empty." >&2
+  exit 1
+fi
+for package_spec in "${packages[@]}"; do
+  if [[ ! "$package_spec" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9-]*)?=[^[:space:]]+$ ]]; then
+    echo "Invalid locked package specification: $package_spec" >&2
+    exit 1
+  fi
+done
+
+timeout --signal=TERM --kill-after=60s 600s \
+  apt-get -o Acquire::Retries=3 update </dev/null
+timeout --signal=TERM --kill-after=60s 1800s \
+  env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none \
+  apt-get install -y --no-install-recommends "${packages[@]}" </dev/null
+
+groupadd --system "$RUNNER_GROUP"
+groupadd --system "$JOB_GROUP"
+groupadd --system "$WORK_GROUP"
+useradd \
+  --system \
+  --gid "$RUNNER_GROUP" \
+  --groups "$WORK_GROUP" \
+  --create-home \
+  --home-dir "/home/$RUNNER_USER" \
+  --shell /usr/sbin/nologin \
+  --comment "One-job libkrun GitHub Actions control account" \
+  "$RUNNER_USER"
+useradd \
+  --system \
+  --gid "$JOB_GROUP" \
+  --groups "$WORK_GROUP" \
+  --no-create-home \
+  --home-dir "$INSTALL_DIR/_work/job-home" \
+  --shell /usr/sbin/nologin \
+  --comment "Credential-free libkrun package execution account" \
+  "$JOB_USER"
+id -u "$JOB_USER" > "$STATE_DIR/job-uid"
+chown root:root "$STATE_DIR/job-uid"
+chmod 0600 "$STATE_DIR/job-uid"
+touch "$STATE_DIR/job-account-created"
+chown root:root "$STATE_DIR/job-account-created"
+chmod 0600 "$STATE_DIR/job-account-created"
+install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_GROUP" "/home/$RUNNER_USER"
+install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_GROUP" "$INSTALL_DIR"
+
+cc \
+  -std=c11 -O2 -Wall -Wextra -Werror \
+  -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack \
+  "$SCRIPT_DIR/agi-libkrun-sandbox-exec.c" \
+  -o "$JOB_SANDBOX.new"
+install -m 0755 -o root -g root "$JOB_SANDBOX.new" "$JOB_SANDBOX"
+rm -f "$JOB_SANDBOX.new"
+setcap cap_kill,cap_setgid,cap_setuid,cap_sys_ptrace=ep "$JOB_SANDBOX"
+if [[ "$(getcap "$JOB_SANDBOX")" != \
+  "$JOB_SANDBOX cap_kill,cap_setgid,cap_setuid,cap_sys_ptrace=ep" ]]; then
+  echo "The package sandbox launcher does not have the exact reviewed capabilities." >&2
+  exit 1
+fi
+
+DOWNLOAD_DIR=$(mktemp -d -p /var/tmp agi-libkrun-runner.XXXXXXXX)
+chmod 0700 "$DOWNLOAD_DIR"
+ARCHIVE="$DOWNLOAD_DIR/actions-runner-linux-arm64-${RUNNER_VERSION}.tar.gz"
+curl --fail --silent --show-error --location "$RUNNER_URL" --output "$ARCHIVE"
+printf '%s  %s\n' "$RUNNER_SHA256" "$ARCHIVE" | sha256sum --check --strict
+tar --extract --gzip --file "$ARCHIVE" --directory "$INSTALL_DIR"
+chown -R "$RUNNER_USER:$RUNNER_GROUP" "$INSTALL_DIR"
+chmod -R u=rwX,go= "$INSTALL_DIR"
+chmod 0711 "$INSTALL_DIR"
+install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_GROUP" "$INSTALL_DIR/_work"
+
+REGISTRATION_TOKEN=$(< "$TOKEN_FILE")
+if [[ "${#REGISTRATION_TOKEN}" -lt 20 || "${#REGISTRATION_TOKEN}" -gt 1023 \
+  || "$REGISTRATION_TOKEN" =~ [[:space:]] ]]; then
+  echo "The organization runner registration token is malformed." >&2
+  exit 1
+fi
+/usr/sbin/runuser \
+  --user "$RUNNER_USER" \
+  --group "$RUNNER_GROUP" \
+  --supp-group "$WORK_GROUP" \
+  -- \
+  /usr/bin/env -i \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME="/home/$RUNNER_USER" \
+    USER="$RUNNER_USER" \
+    LOGNAME="$RUNNER_USER" \
+    SHELL=/usr/sbin/nologin \
+    ACTIONS_RUNNER_INPUT_TOKEN="$REGISTRATION_TOKEN" \
+    "$INSTALL_DIR/config.sh" \
+      --unattended \
+      --ephemeral \
+      --disableupdate \
+      --no-default-labels \
+      --url "$ORGANIZATION_URL" \
+      --runnergroup "$RUNNER_GROUP_NAME" \
+      --name "$EPHEMERAL_LABEL" \
+      --labels "$EPHEMERAL_LABEL" \
+      --work _work
+unset REGISTRATION_TOKEN
+cleanup_token
+TOKEN_FILE=
+
+chmod 0600 \
+  "$INSTALL_DIR/.runner" \
+  "$INSTALL_DIR/.credentials" \
+  "$INSTALL_DIR/.credentials_rsaparams"
+chmod 0711 "$INSTALL_DIR"
+chmod 0750 "$INSTALL_DIR/_work"
+RUNNER_REGISTRATION_ID=$(/usr/bin/python3 - \
+  "$INSTALL_DIR/.runner" "$EPHEMERAL_LABEL" "$ORGANIZATION_URL" <<'PY'
+import json
+import os
+import stat
+import sys
+
+path, expected_name, expected_url = sys.argv[1:]
+before = os.lstat(path)
+if not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600:
+    raise SystemExit("runner registration metadata is not a protected regular file")
+if before.st_size <= 0 or before.st_size > 65536:
+    raise SystemExit("runner registration metadata has an invalid size")
+flags = os.O_RDONLY | os.O_CLOEXEC
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+descriptor = os.open(path, flags)
+try:
+    opened = os.fstat(descriptor)
+    if (opened.st_dev, opened.st_ino, opened.st_size) != (
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+    ):
+        raise SystemExit("runner registration metadata changed before open")
+    raw = os.read(descriptor, 65537)
+    if len(raw) != opened.st_size:
+        raise SystemExit("runner registration metadata changed while being read")
+finally:
+    os.close(descriptor)
+
+def closed_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key: {key}")
+        result[key] = value
+    return result
+
+try:
+    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=closed_object)
+except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+    raise SystemExit("runner registration metadata is malformed") from error
+registration_id = payload.get("agentId")
+if isinstance(registration_id, bool) or not isinstance(registration_id, int) or registration_id <= 0:
+    raise SystemExit("runner registration ID is invalid")
+if payload.get("agentName") != expected_name:
+    raise SystemExit("runner registration name does not match the one-time identity")
+if payload.get("gitHubUrl") != expected_url or payload.get("workFolder") != "_work":
+    raise SystemExit("runner registration organization or work directory is invalid")
+after = os.lstat(path)
+if (after.st_dev, after.st_ino, after.st_size) != (
+    before.st_dev,
+    before.st_ino,
+    before.st_size,
+):
+    raise SystemExit("runner registration metadata was replaced")
+print(registration_id)
+PY
+)
+if [[ ! "$RUNNER_REGISTRATION_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+  echo "Unable to bind the one-job runner to its GitHub registration ID." >&2
+  exit 1
+fi
+
+RUN_EVIDENCE_DIR="$EVIDENCE_ROOT/$EPHEMERAL_LABEL-$RUNNER_REGISTRATION_ID"
+ENROLLMENT_RECEIPT="$RUN_EVIDENCE_DIR/enrollment-receipt.json"
+CLEANUP_CERTIFICATE="$RUN_EVIDENCE_DIR/root-cleanup.txt"
+CLEANUP_ATTESTATION="$RUN_EVIDENCE_DIR/cleanup-attestation.json"
+if [[ -e "$RUN_EVIDENCE_DIR" || -L "$RUN_EVIDENCE_DIR" ]]; then
+  echo "Run-scoped evidence already exists; refusing to replace it." >&2
+  exit 1
+fi
+install -d -m 0710 -o root -g "$RUNNER_GROUP" "$RUN_EVIDENCE_DIR"
+SOURCE_CERTIFICATE_ANCHOR=$(dd if=/dev/urandom bs=32 count=1 status=none | sha256sum)
+SOURCE_CERTIFICATE_ANCHOR=${SOURCE_CERTIFICATE_ANCHOR%%[[:space:]]*}
+[[ "$SOURCE_CERTIFICATE_ANCHOR" =~ ^[a-f0-9]{64}$ ]] || {
+  echo "Unable to create the cleanup certificate anchor." >&2
+  exit 1
+}
+ENROLLED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+[[ "$ENROLLED_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || {
+  echo "Unable to create the enrollment timestamp." >&2
+  exit 1
+}
+/usr/bin/python3 - \
+  "$ENROLLMENT_RECEIPT" "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" \
+  "$EXPECTED_WORKFLOW_REF" "$EXPECTED_REF" "$EXPECTED_EVENT" "$EXPECTED_JOB" \
+  "$EPHEMERAL_LABEL" "$RUNNER_REGISTRATION_ID" "$RUNNER_GROUP_NAME" \
+  "$EXPECTED_RUNNER_GROUP_ID" "$EXPECTED_RUN_ID" "$EXPECTED_RUN_ATTEMPT" \
+  "$EXPECTED_PLAN_DIGEST" "$EXPECTED_MANIFEST_DIGEST" "$EXPECTED_WORKFLOW_DIGEST" \
+  "$EXPECTED_TEST_SCOPE_DIGEST" "$HOST_IDENTITY_DIGEST" "$SOURCE_CERTIFICATE_ANCHOR" \
+  "$CLEANUP_CERTIFICATE" "$CLEANUP_ATTESTATION" "$ENROLLED_AT" <<'PY'
+import json
+import os
+import pathlib
+import stat
+import sys
+
+(
+    output,
+    repository,
+    repository_sha,
+    workflow_ref,
+    git_ref,
+    event_name,
+    job_name,
+    runner_name,
+    registration_id,
+    runner_group_name,
+    runner_group_id,
+    run_id,
+    run_attempt,
+    plan_digest,
+    manifest_digest,
+    workflow_digest,
+    test_scope_digest,
+    host_identity_digest,
+    source_certificate_anchor,
+    cleanup_certificate_path,
+    cleanup_attestation_path,
+    enrolled_at,
+) = sys.argv[1:]
+payload = {
+    "cleanup_attestation_path": cleanup_attestation_path,
+    "cleanup_certificate_path": cleanup_certificate_path,
+    "enrolled_at": enrolled_at,
+    "event_name": event_name,
+    "git_ref": git_ref,
+    "host_identity_digest": host_identity_digest,
+    "job_name": job_name,
+    "manifest_digest": manifest_digest,
+    "plan_digest": plan_digest,
+    "repository": repository,
+    "repository_sha": repository_sha,
+    "run_attempt": run_attempt,
+    "run_id": run_id,
+    "runner_group_id": runner_group_id,
+    "runner_group_name": runner_group_name,
+    "runner_label": runner_name,
+    "runner_name": runner_name,
+    "runner_registration_id": registration_id,
+    "schema": "arm-dashboard-agi-enrollment",
+    "source_cleanup_certificate_anchor": source_certificate_anchor,
+    "test_scope_digest": test_scope_digest,
+    "version": 1,
+    "workflow_digest": workflow_digest,
+    "workflow_ref": workflow_ref,
+}
+encoded = (
+    json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n"
+).encode("ascii")
+destination = pathlib.Path(output)
+if destination.exists() or destination.is_symlink():
+    raise SystemExit("enrollment receipt already exists")
+temporary = destination.with_name(f".{destination.name}.tmp.{os.getpid()}")
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+descriptor = os.open(temporary, flags, 0o600)
+try:
+    view = memoryview(encoded)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise SystemExit("short write while creating enrollment receipt")
+        view = view[written:]
+    os.fchmod(descriptor, 0o444)
+    os.fsync(descriptor)
+    if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o444:
+        raise SystemExit("enrollment receipt mode is invalid")
+finally:
+    os.close(descriptor)
+try:
+    os.rename(temporary, destination)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
+ENROLLMENT_RECEIPT_SHA256=$(sha256sum "$ENROLLMENT_RECEIPT")
+ENROLLMENT_RECEIPT_SHA256=${ENROLLMENT_RECEIPT_SHA256%%[[:space:]]*}
+[[ "$ENROLLMENT_RECEIPT_SHA256" =~ ^[a-f0-9]{64}$ ]] || {
+  echo "Unable to digest the enrollment receipt." >&2
+  exit 1
+}
+
+publish_admission_config() {
+  local temporary
+  [[ ! -e "$ADMISSION_CONFIG" && ! -L "$ADMISSION_CONFIG" ]] || return 1
+  temporary=$(mktemp /etc/agi-libkrun-admission.conf.tmp.XXXXXXXX) || return 1
+  if ! {
+    {
+      printf 'schema=arm-dashboard-agi-admission\n'
+      printf 'version=3\n'
+      printf 'repository=%s\n' "$EXPECTED_REPOSITORY"
+      printf 'repository_sha=%s\n' "$EXPECTED_SHA"
+      printf 'workflow_ref=%s\n' "$EXPECTED_WORKFLOW_REF"
+      printf 'git_ref=%s\n' "$EXPECTED_REF"
+      printf 'event_name=%s\n' "$EXPECTED_EVENT"
+      printf 'job_name=%s\n' "$EXPECTED_JOB"
+      printf 'runner_name=%s\n' "$EPHEMERAL_LABEL"
+      printf 'runner_label=%s\n' "$EPHEMERAL_LABEL"
+      printf 'runner_registration_id=%s\n' "$RUNNER_REGISTRATION_ID"
+      printf 'runner_group_name=%s\n' "$RUNNER_GROUP_NAME"
+      printf 'runner_group_id=%s\n' "$EXPECTED_RUNNER_GROUP_ID"
+      printf 'run_id=%s\n' "$EXPECTED_RUN_ID"
+      printf 'run_attempt=%s\n' "$EXPECTED_RUN_ATTEMPT"
+      printf 'plan_digest=%s\n' "$EXPECTED_PLAN_DIGEST"
+      printf 'manifest_digest=%s\n' "$EXPECTED_MANIFEST_DIGEST"
+      printf 'workflow_digest=%s\n' "$EXPECTED_WORKFLOW_DIGEST"
+      printf 'test_scope_digest=%s\n' "$EXPECTED_TEST_SCOPE_DIGEST"
+      printf 'host_identity_digest=%s\n' "$HOST_IDENTITY_DIGEST"
+      printf 'source_cleanup_certificate_anchor=%s\n' "$SOURCE_CERTIFICATE_ANCHOR"
+      printf 'evidence_directory=%s\n' "$RUN_EVIDENCE_DIR"
+      printf 'enrollment_receipt_path=%s\n' "$ENROLLMENT_RECEIPT"
+      printf 'enrollment_receipt_sha256=%s\n' "$ENROLLMENT_RECEIPT_SHA256"
+      printf 'cleanup_certificate_path=%s\n' "$CLEANUP_CERTIFICATE"
+      printf 'cleanup_attestation_path=%s\n' "$CLEANUP_ATTESTATION"
+    } > "$temporary" \
+      && chown "root:$RUNNER_GROUP" "$temporary" \
+      && chmod 0640 "$temporary" \
+      && sync -f "$temporary" \
+      && [[ ! -e "$ADMISSION_CONFIG" && ! -L "$ADMISSION_CONFIG" ]] \
+      && mv "$temporary" "$ADMISSION_CONFIG" \
+      && sync -f "$ADMISSION_CONFIG"
+  }; then
+    rm -f "$temporary"
+    return 1
+  fi
+}
+publish_admission_config || {
+  echo "Unable to atomically publish root-owned admission metadata." >&2
+  exit 1
+}
+RUNNER_UID=$(id -u "$RUNNER_USER")
+RUNNER_GID=$(id -g "$RUNNER_USER")
+JOB_UID=$(id -u "$JOB_USER")
+JOB_GID=$(id -g "$JOB_USER")
+WORK_GID=$(getent group "$WORK_GROUP" | cut -d: -f3)
+
+cat > "/etc/systemd/system/$SERVICE" <<EOF
+[Unit]
+Description=One-job GitHub Actions Runner - Arm AGI libkrun pilot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=$RUNNER_USER
+Group=$RUNNER_GROUP
+SupplementaryGroups=$WORK_GROUP
+WorkingDirectory=$INSTALL_DIR
+Environment=HOME=/home/$RUNNER_USER
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=$ADMISSION_HOOK
+TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0770,uid=$JOB_UID,gid=$WORK_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-home:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=0700,uid=$JOB_UID,gid=$JOB_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0750,uid=$RUNNER_UID,gid=$WORK_GID
+TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
+TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
+TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
+ExecStart=$INSTALL_DIR/run.sh
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=5min
+Restart=no
+RuntimeMaxSec=45min
+UMask=0027
+PrivateDevices=true
+PrivateIPC=true
+ProtectSystem=strict
+ReadWritePaths=$INSTALL_DIR /home/$RUNNER_USER $STATE_DIR
+ReadOnlyPaths=$ADMISSION_HOOK $ADMISSION_CONFIG $JOB_SANDBOX $COMMAND_GUARD
+ProtectHome=tmpfs
+BindPaths=/home/$RUNNER_USER
+ProtectProc=invisible
+RemoveIPC=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_KILL CAP_SETUID CAP_SETGID CAP_SYS_PTRACE
+MemoryMax=64G
+TasksMax=4096
+LimitNOFILE=65536
+CPUQuota=1600%
+IOWeight=50
+ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE
+EOF
+
+systemd-analyze verify "/etc/systemd/system/$SERVICE"
+systemctl daemon-reload
+systemctl start "$SERVICE"
+sleep 3
+
+listener_count=$(pgrep -u "$RUNNER_USER" -f "^$INSTALL_DIR/bin/Runner.Listener run$" | wc -l)
+if [[ "$listener_count" -ne 1 ]]; then
+  echo "Unexpected ephemeral runner listener count: $listener_count" >&2
+  systemctl --no-pager --full status "$SERVICE" || true
+  exit 1
+fi
+
+systemctl --no-pager --full status "$SERVICE"
+trap - ERR HUP INT TERM
+echo "ephemeral_runner_status=ready"
+echo "runner_name=$EPHEMERAL_LABEL"
+echo "runner_label=$EPHEMERAL_LABEL"
+echo "runner_registration_id=$RUNNER_REGISTRATION_ID"
+echo "runner_group_name=$RUNNER_GROUP_NAME"
+echo "runner_group_id=$EXPECTED_RUNNER_GROUP_ID"
+echo "host_identity_digest=$HOST_IDENTITY_DIGEST"
+echo "source_cleanup_certificate_anchor=$SOURCE_CERTIFICATE_ANCHOR"
+echo "enrollment_receipt_path=$ENROLLMENT_RECEIPT"
+echo "enrollment_receipt_sha256=$ENROLLMENT_RECEIPT_SHA256"
