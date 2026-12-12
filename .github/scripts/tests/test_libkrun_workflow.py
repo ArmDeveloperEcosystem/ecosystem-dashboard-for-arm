@@ -16,7 +16,7 @@ WORKFLOW = ROOT / f".github/workflows/test-{SLUG}.yml"
 SUPPLEMENTAL = ROOT / f".github/workflows/supplemental-kvm-{SLUG}.yml"
 HELPER = ROOT / f".github/scripts/tests/{SLUG}_guest_smoke.sh"
 PAGE = ROOT / f"content/linux/opensource_packages/{SLUG}.md"
-CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+CHECKOUT = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"
 OUTPUTS = {
     "contract_version", "package_slug", "package_name", "package_version",
     "run_status", "badge_status", "core_failed", "tests_passed", "tests_failed",
@@ -24,8 +24,14 @@ OUTPUTS = {
     "regression_result", "regression_comparison", "regression_current_version",
     "regression_latest_version", "regression_next_installed_version", "regression_policy", "run_id",
     "run_attempt", "job_name", "dashboard_link", "timestamp",
+    "repository_sha", "workflow_digest", "test_scope_digest", "test_statuses",
+    "raw_result_json", "raw_result_sha256", "started_at", "completed_at",
 }
-# Preserve Xen's contract and include the requested explicit regression policy output.
+SIDECAR_OUTPUTS = {
+    "repository_sha", "workflow_digest", "test_scope_digest", "test_statuses",
+    "raw_result_json", "raw_result_sha256", "started_at", "completed_at",
+}
+# Preserve Xen's contract and add only the reviewed policy and sidecar evidence.
 
 
 class PackageWorkflowTests(unittest.TestCase):
@@ -89,7 +95,10 @@ class PackageWorkflowTests(unittest.TestCase):
         self.assertEqual(set(self.job["outputs"]), OUTPUTS)
         reference_keys = set(reference["jobs"]["test-xen-hypervisor"]["outputs"])
         self.assertTrue(reference_keys.issubset(self.job["outputs"]))
-        self.assertLessEqual(set(self.job["outputs"]) - reference_keys, {"regression_policy"})
+        self.assertEqual(
+            set(self.job["outputs"]) - reference_keys,
+            {"regression_policy", *SIDECAR_OUTPUTS},
+        )
         self.assertEqual(set(self.doc["on"]["workflow_call"]["outputs"]), OUTPUTS)
         self.assertIn("workflow_dispatch", self.doc["on"])
         self.assertEqual(list(self.doc["jobs"]), ["test-libkrun"])
