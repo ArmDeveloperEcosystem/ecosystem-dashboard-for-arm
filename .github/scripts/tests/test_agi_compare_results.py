@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -25,11 +26,14 @@ AGI_WORKFLOW_DIGEST = "5" * 64
 TEST_SCOPE_DIGEST = "2" * 64
 MANIFEST_DIGEST = "3" * 64
 CLEANUP_DIGEST = "4" * 64
+AGI_EVIDENCE_DIGEST = "ab" * 32
 RUNNER_IDENTITY = f"agi-libkrun-{SHA}"
 UBUNTU_RUN_ID = "48668779268"
 UBUNTU_RUN_ATTEMPT = "1"
+UBUNTU_JOB_NAME = "ubuntu-test-libkrun"
 AGI_RUN_ID = "48668779269"
 AGI_RUN_ATTEMPT = "2"
+AGI_JOB_NAME = "agi-test-libkrun"
 UBUNTU_TIMESTAMP = "2026-12-11T08:05:00Z"
 AGI_TIMESTAMP = "2026-12-11T08:06:00Z"
 EVIDENCE_NOT_BEFORE = "2026-12-11T08:00:00Z"
@@ -46,11 +50,14 @@ TRUSTED_EXPECTATIONS = {
     "expected_runner_identity": RUNNER_IDENTITY,
     "expected_ubuntu_run_id": UBUNTU_RUN_ID,
     "expected_ubuntu_run_attempt": UBUNTU_RUN_ATTEMPT,
+    "expected_ubuntu_job_name": UBUNTU_JOB_NAME,
     "expected_agi_run_id": AGI_RUN_ID,
     "expected_agi_run_attempt": AGI_RUN_ATTEMPT,
+    "expected_agi_job_name": AGI_JOB_NAME,
     "evidence_not_before": EVIDENCE_NOT_BEFORE,
     "evidence_not_after": EVIDENCE_NOT_AFTER,
     "expected_cleanup_certificate_sha256": CLEANUP_DIGEST,
+    "expected_agi_evidence_sha256": AGI_EVIDENCE_DIGEST,
     "approved_os_delta_reasons": (APPROVED_DELTA_REASON,),
 }
 
@@ -62,6 +69,7 @@ def package_result(
     failed_test: int | None = None,
     run_id: str = UBUNTU_RUN_ID,
     run_attempt: str = UBUNTU_RUN_ATTEMPT,
+    job_name: str = UBUNTU_JOB_NAME,
     timestamp: str = UBUNTU_TIMESTAMP,
     workflow_digest: str = UBUNTU_WORKFLOW_DIGEST,
 ) -> dict[str, object]:
@@ -109,7 +117,7 @@ def package_result(
         "regression_next_installed_version": "1.20.0",
         "run_id": run_id,
         "run_attempt": run_attempt,
-        "job_name": "test-libkrun",
+        "job_name": job_name,
         "dashboard_link": "/linux/opensource_packages/libkrun",
         "timestamp": timestamp,
         "repository_sha": SHA,
@@ -135,6 +143,7 @@ def agi_input(
     agi_result = copy.deepcopy(result) if result is not None else package_result()
     agi_result["run_id"] = AGI_RUN_ID
     agi_result["run_attempt"] = AGI_RUN_ATTEMPT
+    agi_result["job_name"] = AGI_JOB_NAME
     agi_result["timestamp"] = AGI_TIMESTAMP
     agi_result["workflow_digest"] = AGI_WORKFLOW_DIGEST
     return {
@@ -201,16 +210,22 @@ def cli_arguments(ubuntu_path: Path, agi_path: Path, output_path: Path) -> list[
         UBUNTU_RUN_ID,
         "--expected-ubuntu-run-attempt",
         UBUNTU_RUN_ATTEMPT,
+        "--expected-ubuntu-job-name",
+        UBUNTU_JOB_NAME,
         "--expected-agi-run-id",
         AGI_RUN_ID,
         "--expected-agi-run-attempt",
         AGI_RUN_ATTEMPT,
+        "--expected-agi-job-name",
+        AGI_JOB_NAME,
         "--evidence-not-before",
         EVIDENCE_NOT_BEFORE,
         "--evidence-not-after",
         EVIDENCE_NOT_AFTER,
         "--expected-cleanup-certificate-sha256",
         CLEANUP_DIGEST,
+        "--expected-agi-evidence-sha256",
+        AGI_EVIDENCE_DIGEST,
         "--approved-os-delta-reason",
         APPROVED_DELTA_REASON,
     ]
@@ -219,6 +234,18 @@ def cli_arguments(ubuntu_path: Path, agi_path: Path, output_path: Path) -> list[
 class AgiCompareResultsTests(unittest.TestCase):
     def test_strict_success_parity(self) -> None:
         result = compare(ubuntu_input(), agi_input())
+        self.assertEqual(
+            {
+                "schema",
+                "version",
+                "publishable",
+                "classification",
+                "identity",
+                "binding",
+                "reasons",
+            },
+            set(result),
+        )
         self.assertEqual("parity", result["classification"])
         self.assertEqual([{"code": "strict_result_parity"}], result["reasons"])
         self.assertEqual(
@@ -229,7 +256,58 @@ class AgiCompareResultsTests(unittest.TestCase):
             AGI_WORKFLOW_DIGEST,
             result["identity"]["agi"]["workflow_digest"],
         )
-        self.assertNotIn("publishable", result)
+        self.assertIs(False, result["publishable"])
+        self.assertEqual(
+            {
+                "schema": "arm-dashboard-agi-comparison-binding",
+                "version": 1,
+                "repository_sha": SHA,
+                "test_scope_digest": TEST_SCOPE_DIGEST,
+                "cohort_manifest_digest": MANIFEST_DIGEST,
+                "runner_identity": RUNNER_IDENTITY,
+                "ubuntu": {
+                    "run_id": UBUNTU_RUN_ID,
+                    "run_attempt": UBUNTU_RUN_ATTEMPT,
+                    "job_name": UBUNTU_JOB_NAME,
+                    "workflow_digest": UBUNTU_WORKFLOW_DIGEST,
+                },
+                "agi": {
+                    "run_id": AGI_RUN_ID,
+                    "run_attempt": AGI_RUN_ATTEMPT,
+                    "job_name": AGI_JOB_NAME,
+                    "workflow_digest": AGI_WORKFLOW_DIGEST,
+                    "evidence_sha256": AGI_EVIDENCE_DIGEST,
+                },
+                "cleanup_certificate_sha256": CLEANUP_DIGEST,
+                "evidence_window": {
+                    "not_before": EVIDENCE_NOT_BEFORE,
+                    "not_after": EVIDENCE_NOT_AFTER,
+                },
+            },
+            result["binding"],
+        )
+
+    def test_each_material_result_field_is_required_for_strict_parity(self) -> None:
+        mutations = {
+            "duration_seconds": 118,
+            "regression_result": (
+                "The bounded native Arm64 regression probe completed with "
+                "different evidence."
+            ),
+            "regression_comparison": (
+                "The candidate used a different reviewed baseline comparison."
+            ),
+        }
+        for field, value in mutations.items():
+            agi_result = package_result()
+            agi_result[field] = value
+            with self.subTest(field=field):
+                result = compare(ubuntu_input(), agi_input(agi_result))
+                self.assertEqual("incomparable", result["classification"])
+                self.assertEqual(
+                    [{"code": "result_outcomes_not_equivalent"}],
+                    result["reasons"],
+                )
 
     def test_matching_deferred_test6_is_parity_but_not_reported_as_passed(self) -> None:
         deferred = package_result(
@@ -469,6 +547,33 @@ class AgiCompareResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(comparator.ComparisonError, "Ubuntu run ID"):
             compare(ubuntu, agi)
 
+    def test_same_workflow_run_is_allowed_for_distinct_jobs(self) -> None:
+        sidecar = agi_input()
+        sidecar["result"]["run_id"] = UBUNTU_RUN_ID
+        sidecar["result"]["run_attempt"] = UBUNTU_RUN_ATTEMPT
+        expectations = dict(TRUSTED_EXPECTATIONS)
+        expectations["expected_agi_run_id"] = UBUNTU_RUN_ID
+        expectations["expected_agi_run_attempt"] = UBUNTU_RUN_ATTEMPT
+        result = comparator.compare_results(
+            ubuntu_input(), sidecar, **expectations
+        )
+        self.assertEqual("parity", result["classification"])
+
+    def test_swapped_or_equal_lane_jobs_are_rejected(self) -> None:
+        ubuntu = ubuntu_input()
+        sidecar = agi_input()
+        ubuntu["result"]["job_name"] = AGI_JOB_NAME
+        sidecar["result"]["job_name"] = UBUNTU_JOB_NAME
+        with self.assertRaisesRegex(comparator.ComparisonError, "Ubuntu job name"):
+            compare(ubuntu, sidecar)
+
+        expectations = dict(TRUSTED_EXPECTATIONS)
+        expectations["expected_agi_job_name"] = UBUNTU_JOB_NAME
+        with self.assertRaisesRegex(comparator.ComparisonError, "job names.*distinct"):
+            comparator.compare_results(
+                ubuntu_input(), agi_input(), **expectations
+            )
+
     def test_wrong_cleanup_certificate_digest_is_rejected(self) -> None:
         sidecar = agi_input()
         sidecar["attestation"]["cleanup"]["certificate_digest"] = "a" * 64
@@ -476,6 +581,16 @@ class AgiCompareResultsTests(unittest.TestCase):
             comparator.ComparisonError, "cleanup-certificate digest"
         ):
             compare(ubuntu_input(), sidecar)
+
+    def test_expected_agi_evidence_digest_must_be_lowercase_sha256(self) -> None:
+        expectations = dict(TRUSTED_EXPECTATIONS)
+        expectations["expected_agi_evidence_sha256"] = AGI_EVIDENCE_DIGEST.upper()
+        with self.assertRaisesRegex(
+            comparator.ComparisonError, "expected AGI evidence digest"
+        ):
+            comparator.compare_results(
+                ubuntu_input(), agi_input(), **expectations
+            )
 
     def test_os_delta_requires_external_exact_reason_approval(self) -> None:
         deferred = package_result(
@@ -524,7 +639,7 @@ class AgiCompareResultsTests(unittest.TestCase):
             comparator.parse_json_bytes(b'{"value":NaN}', "input")
 
     def test_load_json_rejects_non_regular_and_symlink_inputs(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             directory = Path(directory_name)
             with self.assertRaisesRegex(
                 comparator.ComparisonError, "must be a regular file"
@@ -540,8 +655,24 @@ class AgiCompareResultsTests(unittest.TestCase):
             ):
                 comparator.load_json(link, "input")
 
+    def test_load_json_rejects_symlinked_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            real_parent = directory / "real-parent"
+            real_parent.mkdir()
+            input_path = real_parent / "input.json"
+            input_path.write_text("{}", encoding="utf-8")
+            linked_parent = directory / "linked-parent"
+            linked_parent.symlink_to(real_parent, target_is_directory=True)
+
+            with self.assertRaisesRegex(
+                comparator.ComparisonError,
+                "parent directories must not be symlinks",
+            ):
+                comparator.load_json(linked_parent / input_path.name, "input")
+
     def test_load_json_rejects_known_oversized_input_before_reading(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "oversized.json"
             path.write_bytes(b"{" + b" " * comparator.MAX_INPUT_BYTES)
             with mock.patch.object(
@@ -555,7 +686,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     comparator.load_json(path, "input")
 
     def test_load_json_uses_bounded_descriptor_reads(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text("{}", encoding="utf-8")
             requested_sizes: list[int] = []
@@ -573,7 +704,7 @@ class AgiCompareResultsTests(unittest.TestCase):
             )
 
     def test_load_json_rejects_short_descriptor_read(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text('{"value":1}', encoding="utf-8")
 
@@ -588,7 +719,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     comparator.load_json(path, "input")
 
     def test_load_json_rejects_concurrent_path_replacement(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             directory = Path(directory_name)
             path = directory / "input.json"
             displaced = directory / "displaced.json"
@@ -614,7 +745,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     comparator.load_json(path, "input")
 
     def test_load_json_rejects_concurrent_in_place_mutation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text("{}", encoding="utf-8")
             real_read = comparator.os.read
@@ -635,7 +766,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     comparator.load_json(path, "input")
 
     def test_load_json_rejects_concurrent_truncation(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text('{"value":1}', encoding="utf-8")
             real_read = comparator.os.read
@@ -656,7 +787,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     comparator.load_json(path, "input")
 
     def test_load_json_rejects_concurrent_oversize_growth(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text("{}", encoding="utf-8")
             real_read = comparator.os.read
@@ -787,7 +918,7 @@ class AgiCompareResultsTests(unittest.TestCase):
             comparator.validate_agi_input(invalid)
 
     def test_cli_output_is_canonical_and_invalid_input_fails_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             directory = Path(directory_name)
             ubuntu_path = directory / "ubuntu.json"
             agi_path = directory / "agi.json"
@@ -818,12 +949,14 @@ class AgiCompareResultsTests(unittest.TestCase):
                         cli_arguments(ubuntu_path, agi_path, output_path)
                     ),
                 )
-            self.assertFalse(output_path.exists())
+            self.assertEqual(
+                "stale evidence\n", output_path.read_text(encoding="utf-8")
+            )
             error = json.loads(stderr.getvalue())
             self.assertEqual("invalid_input", error["error"]["code"])
 
-    def test_cli_removes_stale_output_on_trust_binding_error(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+    def test_cli_preserves_existing_output_on_trust_binding_error(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             directory = Path(directory_name)
             ubuntu_path = directory / "ubuntu.json"
             agi_path = directory / "agi.json"
@@ -842,12 +975,14 @@ class AgiCompareResultsTests(unittest.TestCase):
                         cli_arguments(ubuntu_path, agi_path, output_path)
                     ),
                 )
-            self.assertFalse(output_path.exists())
+            self.assertEqual(
+                "stale evidence\n", output_path.read_text(encoding="utf-8")
+            )
             error = json.loads(stderr.getvalue())
             self.assertIn("Ubuntu run ID", error["error"]["message"])
 
-    def test_stale_output_is_removed_before_argument_parsing(self) -> None:
-        with tempfile.TemporaryDirectory() as directory_name:
+    def test_existing_output_is_preserved_on_argument_error(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             directory = Path(directory_name)
             ubuntu_path = directory / "ubuntu.json"
             agi_path = directory / "agi.json"
@@ -856,17 +991,142 @@ class AgiCompareResultsTests(unittest.TestCase):
             agi_path.write_text(json.dumps(agi_input()), encoding="utf-8")
             output_path.write_text("stale evidence\n", encoding="utf-8")
             stderr = io.StringIO()
-            with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
-                comparator.main(
-                    [
-                        str(ubuntu_path),
-                        str(agi_path),
-                        "--output",
-                        str(output_path),
-                    ]
+            with redirect_stderr(stderr):
+                self.assertEqual(
+                    2,
+                    comparator.main(
+                        [
+                            str(ubuntu_path),
+                            str(agi_path),
+                            "--output",
+                            str(output_path),
+                        ]
+                    ),
                 )
-            self.assertEqual(2, raised.exception.code)
-            self.assertFalse(output_path.exists())
+            self.assertEqual(
+                "stale evidence\n", output_path.read_text(encoding="utf-8")
+            )
+
+    def test_valid_run_cannot_clobber_regular_or_symlink_output(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            ubuntu_path = directory / "ubuntu.json"
+            agi_path = directory / "agi.json"
+            ubuntu_path.write_text(json.dumps(ubuntu_input()), encoding="utf-8")
+            agi_path.write_text(json.dumps(agi_input()), encoding="utf-8")
+
+            regular_output = directory / "regular.json"
+            regular_output.write_bytes(b"protected regular bytes\n")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    2,
+                    comparator.main(
+                        cli_arguments(ubuntu_path, agi_path, regular_output)
+                    ),
+                )
+            self.assertEqual(b"protected regular bytes\n", regular_output.read_bytes())
+
+            target = directory / "target.json"
+            target.write_bytes(b"protected target bytes\n")
+            symlink_output = directory / "symlink.json"
+            symlink_output.symlink_to(target.name)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    2,
+                    comparator.main(
+                        cli_arguments(ubuntu_path, agi_path, symlink_output)
+                    ),
+                )
+            self.assertTrue(symlink_output.is_symlink())
+            self.assertEqual(b"protected target bytes\n", target.read_bytes())
+
+    def test_concurrently_created_output_wins_without_clobber(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            ubuntu_path = directory / "ubuntu.json"
+            agi_path = directory / "agi.json"
+            output_path = directory / "comparison.json"
+            ubuntu_path.write_text(json.dumps(ubuntu_input()), encoding="utf-8")
+            agi_path.write_text(json.dumps(agi_input()), encoding="utf-8")
+            real_link = comparator.os.link
+
+            def racing_link(
+                source: str,
+                destination: str,
+                *,
+                src_dir_fd: int,
+                dst_dir_fd: int,
+                follow_symlinks: bool,
+            ) -> None:
+                descriptor = os.open(
+                    destination,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=dst_dir_fd,
+                )
+                try:
+                    os.write(descriptor, b"concurrent winner\n")
+                finally:
+                    os.close(descriptor)
+                real_link(
+                    source,
+                    destination,
+                    src_dir_fd=src_dir_fd,
+                    dst_dir_fd=dst_dir_fd,
+                    follow_symlinks=follow_symlinks,
+                )
+
+            with mock.patch.object(comparator.os, "link", side_effect=racing_link):
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        2,
+                        comparator.main(
+                            cli_arguments(ubuntu_path, agi_path, output_path)
+                        ),
+                    )
+            self.assertEqual(b"concurrent winner\n", output_path.read_bytes())
+            self.assertEqual([], list(directory.glob(".comparison.json.*.tmp")))
+
+    def test_duplicate_output_argument_cannot_delete_any_destination(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            ubuntu_path = directory / "ubuntu.json"
+            agi_path = directory / "agi.json"
+            first_output = directory / "first.json"
+            second_output = directory / "second.json"
+            ubuntu_path.write_text(json.dumps(ubuntu_input()), encoding="utf-8")
+            agi_path.write_text(json.dumps(agi_input()), encoding="utf-8")
+            first_output.write_bytes(b"first protected\n")
+            second_output.write_bytes(b"second protected\n")
+            arguments = cli_arguments(ubuntu_path, agi_path, first_output)
+            arguments.extend(("--output", str(second_output)))
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(2, comparator.main(arguments))
+            self.assertEqual(b"first protected\n", first_output.read_bytes())
+            self.assertEqual(b"second protected\n", second_output.read_bytes())
+
+    def test_invalid_output_path_cannot_delete_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            child = directory / "child"
+            child.mkdir()
+            ubuntu_path = directory / "ubuntu.json"
+            agi_path = directory / "agi.json"
+            protected_output = directory / "protected.json"
+            ubuntu_path.write_text(json.dumps(ubuntu_input()), encoding="utf-8")
+            agi_path.write_text(json.dumps(agi_input()), encoding="utf-8")
+            protected_output.write_bytes(b"path traversal target\n")
+            invalid_output = child / ".." / protected_output.name
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(
+                    2,
+                    comparator.main(
+                        cli_arguments(ubuntu_path, agi_path, invalid_output)
+                    ),
+                )
+            self.assertEqual(
+                b"path traversal target\n", protected_output.read_bytes()
+            )
 
     def test_comparison_api_requires_trusted_expectations(self) -> None:
         with self.assertRaises(TypeError):

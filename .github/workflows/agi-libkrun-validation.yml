@@ -6,11 +6,62 @@ permissions:
 on:
   workflow_call:
     inputs:
-      runner_label:
-        description: One-time AGI runner label
+      reviewed_commit_sha:
+        description: Exact upstream commit selected by the trusted dispatcher
+        required: true
+        type: string
+      workflow_digest:
+        description: SHA-256 of the reviewed AGI workflow
+        required: true
+        type: string
+      test_scope_digest:
+        description: SHA-256 of the reviewed lockfile and probe scope
+        required: true
+        type: string
+      manifest_digest:
+        description: Semantic SHA-256 of the reviewed cohort manifest
+        required: true
+        type: string
+      plan_digest:
+        description: SHA-256 of the canonical trusted dispatch plan
+        required: true
+        type: string
+      cohort_id:
+        description: Static reviewed cohort identifier
+        required: true
+        type: string
+      expected_os_delta_reason:
+        description: Trusted dispatcher approval for the intentional OS delta
         required: true
         type: string
     outputs:
+      repository_sha:
+        description: Exact repository commit tested
+        value: ${{ jobs.test-libkrun.outputs.repository_sha }}
+      workflow_digest:
+        description: Reviewed AGI workflow digest
+        value: ${{ jobs.test-libkrun.outputs.workflow_digest }}
+      test_scope_digest:
+        description: Reviewed AGI test-scope digest
+        value: ${{ jobs.test-libkrun.outputs.test_scope_digest }}
+      manifest_digest:
+        description: Reviewed cohort manifest digest
+        value: ${{ jobs.test-libkrun.outputs.manifest_digest }}
+      plan_digest:
+        description: Reviewed canonical dispatch-plan digest
+        value: ${{ jobs.test-libkrun.outputs.plan_digest }}
+      cohort_id:
+        description: Reviewed cohort identifier
+        value: ${{ jobs.test-libkrun.outputs.cohort_id }}
+      runner_label:
+        description: Internally derived one-job runner label
+        value: ${{ jobs.test-libkrun.outputs.runner_label }}
+      expected_os_delta_reason:
+        description: Trusted dispatcher approval for the intentional OS delta
+        value: ${{ jobs.test-libkrun.outputs.expected_os_delta_reason }}
+      publishable:
+        description: AGI evidence is never dashboard-publishable
+        value: ${{ jobs.test-libkrun.outputs.publishable }}
       contract_version:
         description: Output contract version
         value: ${{ jobs.test-libkrun.outputs.contract_version }}
@@ -44,6 +95,9 @@ on:
       duration_seconds:
         description: Total duration across tests
         value: ${{ jobs.test-libkrun.outputs.duration_seconds }}
+      test_statuses:
+        description: Canonical JSON object containing the real status of Tests 1-6
+        value: ${{ jobs.test-libkrun.outputs.test_statuses }}
       regression_status:
         description: Regression test status
         value: ${{ jobs.test-libkrun.outputs.regression_status }}
@@ -81,11 +135,32 @@ on:
         description: Dashboard route for this package
         value: ${{ jobs.test-libkrun.outputs.dashboard_link }}
       timestamp:
-        description: UTC timestamp for this package run
+        description: UTC completion timestamp for this package run
         value: ${{ jobs.test-libkrun.outputs.timestamp }}
+      started_at:
+        description: UTC timestamp captured before package work starts
+        value: ${{ jobs.test-libkrun.outputs.started_at }}
+      completed_at:
+        description: UTC timestamp captured after tests and summary work finish
+        value: ${{ jobs.test-libkrun.outputs.completed_at }}
+      raw_result_json:
+        description: Canonical comparator-ready package result JSON
+        value: ${{ jobs.test-libkrun.outputs.raw_result_json }}
+      raw_result_sha256:
+        description: SHA-256 of canonical raw_result_json plus its trailing newline
+        value: ${{ jobs.test-libkrun.outputs.raw_result_sha256 }}
+      host_facts_json:
+        description: Closed canonical trusted AGI host facts for evidence emission
+        value: ${{ jobs.test-libkrun.outputs.host_facts_json }}
+      host_facts_sha256:
+        description: SHA-256 of canonical host_facts_json plus its trailing newline
+        value: ${{ jobs.test-libkrun.outputs.host_facts_sha256 }}
 jobs:
   test-libkrun:
-    runs-on: ${{ inputs.runner_label }}
+    name: agi-libkrun
+    runs-on:
+      group: ecosystem-dashboard-agi
+      labels: agi-libkrun-${{ inputs.reviewed_commit_sha }}-r${{ github.run_id }}-a${{ github.run_attempt }}
     environment: agi-runner-pilot
     concurrency:
       group: agi-libkrun-ephemeral
@@ -105,7 +180,22 @@ jobs:
       AGI_JOB_HOME: /opt/actions-runner-libkrun/_work/job-home
       AGI_JOB_INPUTS: /opt/actions-runner-libkrun/_work/job-inputs
       AGI_TRUSTED_RESULTS: /opt/actions-runner-libkrun/_work/trusted-results
+      TRUSTED_REPOSITORY_SHA: ${{ inputs.reviewed_commit_sha }}
+      DERIVED_RUNNER_LABEL: agi-libkrun-${{ inputs.reviewed_commit_sha }}-r${{ github.run_id }}-a${{ github.run_attempt }}
+      AGI_PLAN_DIGEST: ${{ inputs.plan_digest }}
+      AGI_MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
+      AGI_WORKFLOW_DIGEST: ${{ inputs.workflow_digest }}
+      AGI_TEST_SCOPE_DIGEST: ${{ inputs.test_scope_digest }}
     outputs:
+      repository_sha: ${{ steps.trust.outputs.repository_sha }}
+      workflow_digest: ${{ steps.trust.outputs.workflow_digest }}
+      test_scope_digest: ${{ steps.trust.outputs.test_scope_digest }}
+      manifest_digest: ${{ steps.trust.outputs.manifest_digest }}
+      plan_digest: ${{ steps.trust.outputs.plan_digest }}
+      cohort_id: ${{ steps.trust.outputs.cohort_id }}
+      runner_label: ${{ steps.trust.outputs.runner_label }}
+      expected_os_delta_reason: ${{ steps.trust.outputs.expected_os_delta_reason }}
+      publishable: "false"
       contract_version: "2.0"
       package_slug: ${{ steps.metadata.outputs.package_slug }}
       package_name: "libkrun"
@@ -117,6 +207,7 @@ jobs:
       tests_failed: ${{ steps.summary.outputs.failed || '5' }}
       tests_skipped: ${{ steps.summary.outputs.skipped || '0' }}
       duration_seconds: ${{ steps.summary.outputs.duration || '0' }}
+      test_statuses: ${{ steps.result.outputs.test_statuses }}
       regression_status: ${{ steps.test6.outputs.status || 'failed' }}
       regression_decision: ${{ steps.test6.outputs.decision || 'baseline_failed' }}
       regression_result: ${{ steps.test6.outputs.regression_result || 'No regression validation evidence.' }}
@@ -127,27 +218,98 @@ jobs:
       regression_policy: runtime_validation_not_automated
       run_id: ${{ github.run_id }}
       run_attempt: ${{ github.run_attempt }}
-      job_name: ${{ github.job }}
+      job_name: agi-libkrun
       dashboard_link: ${{ steps.metadata.outputs.dashboard_link }}
-      timestamp: ${{ steps.metadata.outputs.timestamp }}
+      timestamp: ${{ steps.result.outputs.completed_at }}
+      started_at: ${{ steps.metadata.outputs.started_at }}
+      completed_at: ${{ steps.result.outputs.completed_at }}
+      raw_result_json: ${{ steps.result.outputs.raw_result_json }}
+      raw_result_sha256: ${{ steps.result.outputs.raw_result_sha256 }}
+      host_facts_json: ${{ steps.host.outputs.host_facts_json }}
+      host_facts_sha256: ${{ steps.host.outputs.host_facts_sha256 }}
     steps:
       - name: Checkout exact reviewed commit without credentials
         run: |
           set -euo pipefail
+          [[ "$TRUSTED_REPOSITORY_SHA" =~ ^[0-9a-f]{40}$ ]]
           test -z "$(find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -print -quit)"
           git init "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" remote add origin \
             https://github.com/ArmDeveloperEcosystem/ecosystem-dashboard-for-arm.git
           git -C "$GITHUB_WORKSPACE" -c protocol.version=2 fetch \
-            --no-tags --depth=1 origin "$GITHUB_SHA"
-          test "$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          git -C "$GITHUB_WORKSPACE" checkout --detach "$GITHUB_SHA"
-          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+            --no-tags --depth=1 origin "$TRUSTED_REPOSITORY_SHA"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)" = \
+            "$TRUSTED_REPOSITORY_SHA"
+          git -C "$GITHUB_WORKSPACE" checkout --detach "$TRUSTED_REPOSITORY_SHA"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = \
+            "$TRUSTED_REPOSITORY_SHA"
           test -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain=v1 --untracked-files=all)"
           chgrp github-runner-libkrun-work "$(dirname "$GITHUB_WORKSPACE")"
           chmod 0750 "$(dirname "$GITHUB_WORKSPACE")"
           chgrp -R github-runner-libkrun-work "$GITHUB_WORKSPACE"
           chmod -R u=rwX,g=rX,o= "$GITHUB_WORKSPACE"
+
+      - name: Bind trusted dispatch metadata
+        id: trust
+        env:
+          EXPECTED_WORKFLOW_DIGEST: ${{ inputs.workflow_digest }}
+          EXPECTED_TEST_SCOPE_DIGEST: ${{ inputs.test_scope_digest }}
+          EXPECTED_MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
+          EXPECTED_PLAN_DIGEST: ${{ inputs.plan_digest }}
+          EXPECTED_COHORT_ID: ${{ inputs.cohort_id }}
+          EXPECTED_OS_DELTA_REASON: ${{ inputs.expected_os_delta_reason }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = "$DERIVED_RUNNER_LABEL"
+
+          [[ "$EXPECTED_WORKFLOW_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_TEST_SCOPE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_MANIFEST_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$EXPECTED_PLAN_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          test "$EXPECTED_COHORT_ID" = canary-001
+          test "$EXPECTED_OS_DELTA_REASON" = \
+            "The protected AGI lane intentionally runs Ubuntu 26.04 while the hosted reference lane runs Ubuntu 24.04."
+
+          actual_workflow_digest=$(sha256sum \
+            .github/workflows/agi-libkrun-validation.yml | awk '{print $1}')
+          actual_test_scope_digest=$(python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          paths = (
+              ("lockfile", ".github/runner/agi/libkrun-packages.ubuntu-26.04.lock"),
+              ("probe", ".github/runner/agi/libkrun-api-probe.py"),
+              ("probe", ".github/runner/agi/libkrun-consumer.c"),
+          )
+          scope = [
+              {
+                  "kind": kind,
+                  "path": path,
+                  "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+              }
+              for kind, path in paths
+          ]
+          canonical = json.dumps(
+              scope, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          print(hashlib.sha256(canonical.encode("ascii")).hexdigest())
+          PY
+          )
+
+          test "$actual_workflow_digest" = "$EXPECTED_WORKFLOW_DIGEST"
+          test "$actual_test_scope_digest" = "$EXPECTED_TEST_SCOPE_DIGEST"
+
+          {
+            echo "repository_sha=$TRUSTED_REPOSITORY_SHA"
+            echo "workflow_digest=$EXPECTED_WORKFLOW_DIGEST"
+            echo "test_scope_digest=$EXPECTED_TEST_SCOPE_DIGEST"
+            echo "manifest_digest=$EXPECTED_MANIFEST_DIGEST"
+            echo "plan_digest=$EXPECTED_PLAN_DIGEST"
+            echo "cohort_id=$EXPECTED_COHORT_ID"
+            echo "runner_label=$DERIVED_RUNNER_LABEL"
+            echo "expected_os_delta_reason=$EXPECTED_OS_DELTA_REASON"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Verify ephemeral AGI runner security boundary
         run: |
@@ -157,7 +319,7 @@ jobs:
           grep -Fx 'VERSION_ID="26.04"' /etc/os-release
           test "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p')" = Neoverse-V3AE
           test "$(id -un)" = github-runner-libkrun-control
-          test "$RUNNER_NAME" = "${{ inputs.runner_label }}"
+          test "$RUNNER_NAME" = "$DERIVED_RUNNER_LABEL"
           test ! -e /dev/kvm
           for private_mount in \
             "$AGI_WORK_ROOT" "$AGI_WORK_ROOT/_temp" "$AGI_JOB_TEMP" \
@@ -234,7 +396,7 @@ jobs:
         id: metadata
         run: |
           # shellcheck disable=SC2129
-          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           echo "package_slug=libkrun" >> "$GITHUB_OUTPUT"
           echo "dashboard_link=/linux/opensource_packages/libkrun" >> "$GITHUB_OUTPUT"
 
@@ -629,6 +791,12 @@ jobs:
           FAILED: ${{ steps.summary.outputs.failed || '0' }}
           SKIPPED: ${{ steps.summary.outputs.skipped || '0' }}
           REGRESSION_DECISION: ${{ steps.test6.outputs.decision || 'unknown' }}
+          REVIEWED_SHA: ${{ steps.trust.outputs.repository_sha }}
+          WORKFLOW_DIGEST: ${{ steps.trust.outputs.workflow_digest }}
+          TEST_SCOPE_DIGEST: ${{ steps.trust.outputs.test_scope_digest }}
+          MANIFEST_DIGEST: ${{ steps.trust.outputs.manifest_digest }}
+          COHORT_ID: ${{ steps.trust.outputs.cohort_id }}
+          RUNNER_LABEL: ${{ steps.trust.outputs.runner_label }}
         run: |
           {
             echo "## libkrun recurring native Arm64 library and API health"
@@ -639,4 +807,251 @@ jobs:
             echo "- Supplemental scope: real guest boot, guest Arm64 identity, filesystem I/O and exit propagation are intended for the protected disposable KVM lane. No successful supplemental run is cited here, and this run contains no guest-boot evidence."
             echo "- Not tested here: guest execution, networking, GPU, confidential computing or guest performance."
             echo "- Regression decision: $REGRESSION_DECISION"
+            echo "- Reviewed repository SHA: \`$REVIEWED_SHA\`"
+            echo "- AGI workflow digest: \`$WORKFLOW_DIGEST\`"
+            echo "- Test-scope digest: \`$TEST_SCOPE_DIGEST\`"
+            echo "- Cohort manifest digest: \`$MANIFEST_DIGEST\`"
+            echo "- Cohort: \`$COHORT_ID\`; runner: \`$RUNNER_LABEL\`"
+            echo "- Publishable: \`false\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Emit canonical raw lane result
+        id: result
+        if: always()
+        env:
+          STARTED_AT: ${{ steps.metadata.outputs.started_at }}
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+          RUN_STATUS: ${{ steps.summary.outputs.overall_status }}
+          BADGE_STATUS: ${{ steps.summary.outputs.badge_status }}
+          CORE_FAILED: ${{ steps.summary.outputs.core_failed }}
+          TESTS_PASSED: ${{ steps.summary.outputs.passed }}
+          TESTS_FAILED: ${{ steps.summary.outputs.failed }}
+          TESTS_SKIPPED: ${{ steps.summary.outputs.skipped }}
+          DURATION_SECONDS: ${{ steps.summary.outputs.duration }}
+          TEST1_STATUS: ${{ steps.test1.outputs.status }}
+          TEST2_STATUS: ${{ steps.test2.outputs.status }}
+          TEST3_STATUS: ${{ steps.test3.outputs.status }}
+          TEST4_STATUS: ${{ steps.test4.outputs.status }}
+          TEST5_STATUS: ${{ steps.test5.outputs.status }}
+          TEST6_STATUS: ${{ steps.test6.outputs.status }}
+          REGRESSION_STATUS: ${{ steps.test6.outputs.status }}
+          REGRESSION_DECISION: ${{ steps.test6.outputs.decision }}
+          REGRESSION_RESULT: ${{ steps.test6.outputs.regression_result }}
+          REGRESSION_COMPARISON: ${{ steps.test6.outputs.comparison }}
+          REGRESSION_CURRENT_VERSION: ${{ steps.test6.outputs.current_version }}
+          REGRESSION_LATEST_VERSION: ${{ steps.test6.outputs.latest_version }}
+          REGRESSION_NEXT_INSTALLED_VERSION: ${{ steps.test6.outputs.next_installed_version }}
+          REPOSITORY_SHA: ${{ steps.trust.outputs.repository_sha }}
+          WORKFLOW_DIGEST: ${{ steps.trust.outputs.workflow_digest }}
+          TEST_SCOPE_DIGEST: ${{ steps.trust.outputs.test_scope_digest }}
+        run: |
+          set -euo pipefail
+          completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          export completed_at
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from datetime import datetime
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          import agi_compare_results as comparator
+
+          def required(name: str) -> str:
+              value = os.environ.get(name, "")
+              if not value:
+                  raise SystemExit(f"missing canonical lane fact: {name}")
+              return value
+
+          def count(name: str) -> int:
+              value = required(name)
+              if not value.isdecimal():
+                  raise SystemExit(f"noncanonical lane count: {name}")
+              return int(value)
+
+          statuses = {
+              f"test{ordinal}": required(f"TEST{ordinal}_STATUS")
+              for ordinal in range(1, 7)
+          }
+          started_at = required("STARTED_AT")
+          completed_at = required("completed_at")
+          if datetime.fromisoformat(completed_at.replace("Z", "+00:00")) < \
+                  datetime.fromisoformat(started_at.replace("Z", "+00:00")):
+              raise SystemExit("completion precedes lane start")
+
+          result = {
+              "contract_version": "2.0",
+              "package_slug": "libkrun",
+              "package_name": "libkrun",
+              "package_version": required("PACKAGE_VERSION"),
+              "run_status": required("RUN_STATUS"),
+              "badge_status": required("BADGE_STATUS"),
+              "core_failed": count("CORE_FAILED"),
+              "tests_passed": count("TESTS_PASSED"),
+              "tests_failed": count("TESTS_FAILED"),
+              "tests_skipped": count("TESTS_SKIPPED"),
+              "duration_seconds": count("DURATION_SECONDS"),
+              "test_statuses": statuses,
+              "regression_status": required("REGRESSION_STATUS"),
+              "regression_decision": required("REGRESSION_DECISION"),
+              "regression_result": required("REGRESSION_RESULT"),
+              "regression_comparison": required("REGRESSION_COMPARISON"),
+              "regression_current_version": required(
+                  "REGRESSION_CURRENT_VERSION"
+              ),
+              "regression_latest_version": required("REGRESSION_LATEST_VERSION"),
+              "regression_next_installed_version": required(
+                  "REGRESSION_NEXT_INSTALLED_VERSION"
+              ),
+              "run_id": required("GITHUB_RUN_ID"),
+              "run_attempt": required("GITHUB_RUN_ATTEMPT"),
+              "job_name": "agi-libkrun",
+              "dashboard_link": "/linux/opensource_packages/libkrun",
+              "timestamp": completed_at,
+              "repository_sha": required("REPOSITORY_SHA"),
+              "workflow_digest": required("WORKFLOW_DIGEST"),
+              "test_scope_digest": required("TEST_SCOPE_DIGEST"),
+          }
+          wrapper = {
+              "schema": "arm-dashboard-package-comparison-result",
+              "version": 1,
+              "result": result,
+          }
+          comparator.validate_ubuntu_input(wrapper)
+          canonical_statuses = json.dumps(
+              statuses, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          canonical = json.dumps(
+              wrapper, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          payload = (canonical + "\n").encode("ascii")
+          Path(os.environ["RUNNER_TEMP"], "agi-libkrun.raw-result.json").write_bytes(
+              payload
+          )
+          with Path(os.environ["GITHUB_OUTPUT"]).open(
+              "a", encoding="ascii", newline="\n"
+          ) as stream:
+              stream.write(f"completed_at={completed_at}\n")
+              stream.write(f"test_statuses={canonical_statuses}\n")
+              stream.write(f"raw_result_json={canonical}\n")
+              stream.write(
+                  f"raw_result_sha256={hashlib.sha256(payload).hexdigest()}\n"
+              )
+          PY
+
+      - name: Emit trusted AGI host facts
+        id: host
+        if: always()
+        env:
+          STARTED_AT: ${{ steps.metadata.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.result.outputs.completed_at }}
+          EXPECTED_OS_DELTA_REASON: ${{ steps.trust.outputs.expected_os_delta_reason }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import platform
+          import subprocess
+          from datetime import datetime
+          from pathlib import Path
+
+          def required(name: str) -> str:
+              value = os.environ.get(name, "")
+              if not value:
+                  raise SystemExit(f"missing trusted host fact: {name}")
+              return value
+
+          os_release = platform.freedesktop_os_release()
+          os_id = os_release.get("ID", "")
+          os_version = os_release.get("VERSION_ID", "")
+          kernel_release = platform.release()
+          kernel_architecture = platform.machine()
+          cpu_architecture = subprocess.run(
+              ["uname", "-m"], check=True, capture_output=True, text=True
+          ).stdout.strip()
+          lscpu = subprocess.run(
+              ["lscpu"], check=True, capture_output=True, text=True
+          ).stdout.splitlines()
+          cpu_model = next(
+              (
+                  line.split(":", 1)[1].strip()
+                  for line in lscpu
+                  if line.startswith("Model name:")
+              ),
+              "",
+          )
+          runner_name = required("RUNNER_NAME")
+          runner_label = required("DERIVED_RUNNER_LABEL")
+          started_at = required("STARTED_AT")
+          completed_at = required("COMPLETED_AT")
+
+          if (os_id, os_version) != ("ubuntu", "26.04"):
+              raise SystemExit("trusted AGI lane is not Ubuntu 26.04")
+          if kernel_architecture != "aarch64" or cpu_architecture != "aarch64":
+              raise SystemExit("trusted AGI lane is not aarch64")
+          if not kernel_release or not cpu_model:
+              raise SystemExit("trusted AGI host identity is incomplete")
+          if runner_name != runner_label:
+              raise SystemExit("trusted runner name and derived label differ")
+          if datetime.fromisoformat(completed_at.replace("Z", "+00:00")) < \
+                  datetime.fromisoformat(started_at.replace("Z", "+00:00")):
+              raise SystemExit("trusted AGI completion precedes lane start")
+
+          reason = required("EXPECTED_OS_DELTA_REASON")
+          facts = {
+              "execution_lane": "agi-ubuntu-26.04",
+              "os": {"id": os_id, "version_id": os_version},
+              "kernel": {
+                  "release": kernel_release,
+                  "architecture": kernel_architecture,
+              },
+              "cpu": {
+                  "architecture": cpu_architecture,
+                  "model_name": cpu_model,
+              },
+              "runner": {
+                  "name": runner_name,
+                  "label": runner_label,
+                  "ephemeral": True,
+              },
+              "started_at": started_at,
+              "completed_at": completed_at,
+              "infrastructure_status": "passed",
+              "expected_os_delta": {"status": "approved", "reason": reason},
+          }
+          if set(facts) != {
+              "execution_lane",
+              "os",
+              "kernel",
+              "cpu",
+              "runner",
+              "started_at",
+              "completed_at",
+              "infrastructure_status",
+              "expected_os_delta",
+          }:
+              raise SystemExit("trusted AGI host facts schema is not closed")
+          wrapper = {
+              "schema": "arm-dashboard-agi-host-facts",
+              "version": 1,
+              "facts": facts,
+          }
+          canonical = json.dumps(
+              wrapper, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+          )
+          payload = (canonical + "\n").encode("ascii")
+          Path(os.environ["RUNNER_TEMP"], "agi-libkrun.host-facts.json").write_bytes(
+              payload
+          )
+          with Path(os.environ["GITHUB_OUTPUT"]).open(
+              "a", encoding="ascii", newline="\n"
+          ) as stream:
+              stream.write(f"host_facts_json={canonical}\n")
+              stream.write(
+                  f"host_facts_sha256={hashlib.sha256(payload).hexdigest()}\n"
+              )
+          PY

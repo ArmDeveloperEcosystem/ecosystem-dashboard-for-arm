@@ -32,15 +32,28 @@ historical minimum version, or broad package-workflow compatibility.
 - Systemd service: `github-actions-runner-agi.service`
 - Runner version: `2.338.2`
 
-The permanent listener is only a control point. Third-party package code does
-not execute under its account.
+The permanent listener is only a control and recovery point. Third-party
+package code must run on a one-job registration, never under its account.
 
 ## Execution Boundary
 
-The libkrun workflow uses a one-job runner whose unique label is derived from
-the full reviewed `main` commit SHA. A root-owned pre-job hook rejects any
-unexpected repository, ref, event, workflow, job, actor, triggering actor,
-commit, architecture, or runner label before package steps begin.
+The libkrun lane uses a one-job organization runner in the protected
+`ecosystem-dashboard-agi` runner group. Its unique label binds the full reviewed
+`main` commit SHA, GitHub run ID, and run attempt:
+`agi-libkrun-<40-character-sha>-r<run-id>-a<attempt>`. A root-owned pre-job hook
+rejects an unexpected
+repository, ref, event, workflow, job, actor, triggering actor, commit, run,
+attempt, architecture, runner label, plan, manifest, workflow digest, or test
+scope before package steps begin.
+
+Preparation also captures GitHub's numeric runner registration ID. Admission,
+cleanup, remote deletion, attestation, and offline finalization must all match
+that exact ID; the runner name alone is never accepted as identity proof. The
+operator also supplies the protected runner group's numeric ID, and preparation
+creates a canonical root-owned enrollment receipt that binds both IDs, the host
+identity, the run, the reviewed digests, and a fresh cleanup-certificate anchor.
+Those values are returned to the trusted operator and must be retained outside
+the worker for finalization.
 
 The one-job worker separates trusted orchestration from package execution:
 
@@ -64,11 +77,21 @@ cleanup, and only then requests restoration of the permanent listener.
 
 ## Workflow Contract
 
-`.github/workflows/agi-libkrun-pilot.yml` is bound to protected `main`. Pull
-requests run only the credential-free foundation checks on GitHub-hosted Arm64.
-The AGI package job runs only after a push to `main`, successful foundation
-checks, protected `agi-runner-pilot` environment approval, and registration of
-the exact one-time runner label.
+`.github/workflows/agi-cohort-dispatch.yml` is a manual dispatcher on protected
+upstream `main`. Its requested reviewed SHA must equal the triggering `main`
+commit. The planner independently fetches public upstream `main`, proves the
+commit is reachable, and binds the exact manifest, hosted workflow, AGI
+workflow, and six-test scope by SHA-256.
+
+The cohort manifest is deliberately commit-agnostic. The trusted dispatcher
+injects the triggering protected-main SHA and proves the manifest and every
+referenced byte against that checkout. This avoids a self-referential commit
+pin while preserving exact-SHA execution.
+
+The GitHub-hosted Ubuntu 24.04 reference runs first. Only after it succeeds can
+the protected AGI job queue on the commit-derived one-job label. The AGI job
+still requires independent approval through `agi-runner-pilot`; self-review and
+administrator bypass remain disabled.
 
 `.github/workflows/agi-libkrun-validation.yml` preserves the dashboard result
 contract. Tests 1-5 compile pinned source, validate the native library and
@@ -76,8 +99,57 @@ firmware, exercise API lifecycle and rejection behavior, inspect native ABI and
 dependency closure, and run a native C consumer. Test 6 remains an honest,
 explicit specialized-runtime deferral.
 
-The production `.github/workflows/test-libkrun.yml`, package batches, global
-orchestrator, summaries, Markdown, and dashboard result data remain unchanged.
+The hosted `.github/workflows/test-libkrun.yml` retains its production Ubuntu
+24.04 behavior and also exposes the same reviewed comparison contract. Package
+batches, the global orchestrator, summaries, Markdown, and dashboard result
+data remain unchanged.
+
+## Evidence And Cleanup
+
+The dispatcher emits a comparison-input artifact only after both lanes return
+canonical, digest-verified exact six-test result contracts and all AGI-returned
+run, attempt, plan, manifest, workflow, and cohort bindings match the trusted
+plan. Its bundle digest is retained outside the artifact as a protected-run
+trust anchor. The artifact is explicitly
+`publishable:false` and has no dashboard-write path.
+
+Cleanup produces a root-owned certificate bound to the repository, commit,
+workflow, job, run, attempt, runner, host boot, plan, manifest, workflow digest,
+and test scope. The trusted-workstation finalizer rejects stale, replayed,
+incomplete, substituted, or mismatched cleanup evidence. It accepts exactly two
+post-job registration states:
+
+- The one-job registration is still present and offline in the protected
+  runner group. The finalizer verifies its exact registration ID, name, and
+  group before explicitly deleting it.
+- GitHub has already automatically removed the ephemeral registration. The
+  finalizer verifies that the registration ID and runner name are absent from
+  all organization runners and performs no deletion.
+
+Any duplicate, mismatched, online, or wrong-group registration fails closed.
+
+The offline evidence builder requires independent trusted digests for the exact
+comparison bundle and root cleanup attestation, plus the expected host,
+certificate anchor, enrollment receipt, protected runner-group ID, runner
+registration ID, repository, run, attempt, and plan bindings. The OS difference
+is approved by the reviewed dispatch plan; host-generated evidence cannot
+approve or replace that policy.
+
+Final evidence is staged in a unique sibling directory beneath a caller-owned
+mode-0700 parent. Each file and the staging directory are flushed, the manifest
+is written last, and the complete directory is published with an atomic
+no-replace rename before the parent is flushed:
+
+- `agi-sidecar-evidence.json`
+- `agi-comparison.json`
+- `agi-finalization-manifest.json`
+
+The comparison binds the exact sidecar SHA-256. The manifest binds both output
+digests, all independent lifecycle anchors, and the protected input digests.
+Consumers must reject a directory that lacks a valid finalization manifest.
+
+It has no network, token, publication, dashboard-write, or activation
+capability.
 
 ## Supply-Chain Boundary
 
@@ -94,34 +166,30 @@ require a reimaged, snapshotted, or otherwise immutable worker baseline.
 
 ## Required Controls
 
-1. The protected `agi-runner-pilot` environment must allow only `main`, require
-   an independent reviewer, disallow self-review and admin bypass, and contain
-   no secrets or variables.
-2. The one-time runner must be registered only after environment approval and
-   must use the exact `agi-libkrun-<40-character-main-sha>` identity.
-3. No unrelated workload may run on the CRB during preparation or execution.
-4. The operator must verify local cleanup, permanent-listener recovery, and
-   removal of the one-time GitHub registration after every attempt.
-5. A green package job is not publishable dashboard evidence until those
-   cleanup checks are complete.
-
-The cleanup finalizer runs only from an authenticated trusted workstation. The
-operator supplies the expected `user@host` identity explicitly through both the
-`AGI_EXPECTED_HOST` environment variable and command argument, plus a dedicated
-`AGI_KNOWN_HOSTS_FILE` containing the pinned host key. The finalizer rejects a
-mismatch and contains no personal username, CRB address, or GitHub credential.
+1. Create the organization runner group `ecosystem-dashboard-agi`, restrict it
+   to this repository, and allow only the approved coordinator and adapter
+   workflows. Keep `agi-cpu-shared` as a coordinator/recovery listener only.
+2. Change the protected `agi-runner-pilot` environment branch policy from the
+   retired pilot branch to `main`; retain independent review, prevent
+   self-review, disable administrator bypass, and keep it credential-free.
+3. Register the one-job runner in that protected group only for an approved
+   dispatcher attempt, using the exact run-bound identity documented above.
+4. Run no unrelated workload on the CRB during preparation or execution.
+5. Verify local cleanup, permanent-listener recovery, one-job registration
+   removal, and the run-bound attestation after every attempt.
+6. Keep all AGI evidence non-publishable until a human reviews parity and any
+   expected OS difference.
 
 ## Remaining Gates Before Migration
 
-1. Keep GitHub-hosted Ubuntu 24.04 as the comparison lane.
-2. Introduce a signed cohort manifest and deterministic result comparator.
-3. Validate one package from each execution archetype: user-space,
-   compiled, service, container, and KVM/runtime.
-4. Use an immutable or resettable AGI worker baseline before broad execution.
-5. Migrate in small reviewed cohorts; stop the cohort on cleanup, identity, or
-   infrastructure failure.
-6. Keep all AGI sidecar evidence non-publishable until a human reviews parity
-   and any OS-specific differences.
+1. Complete the runner-group and protected-environment controls above.
+2. Use an immutable or resettable AGI worker baseline before broad execution.
+3. Validate one package from each execution archetype: user-space, compiled,
+   service, container, and KVM/runtime.
+4. Migrate in small reviewed cohorts and stop on cleanup, identity,
+   infrastructure, or parity failure.
+5. Keep GitHub-hosted Ubuntu 24.04 as the comparison lane while AGI remains on
+   Ubuntu 26.04.
 
 Do not switch the global orchestrator or existing package workflows to AGI
 until these gates are reviewed and staged parity evidence is green.

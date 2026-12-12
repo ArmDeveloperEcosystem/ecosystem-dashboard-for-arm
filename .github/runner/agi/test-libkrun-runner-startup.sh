@@ -4,46 +4,218 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PREPARE="$SCRIPT_DIR/prepare-libkrun-ephemeral-runner.sh"
-WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-validation.yml"
-CALLER_WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-pilot.yml"
 ADMISSION="$SCRIPT_DIR/admit-libkrun-job.sh"
+CLEANUP="$SCRIPT_DIR/cleanup-libkrun-ephemeral-runner.sh"
+ATTESTER="$SCRIPT_DIR/attest-agi-cleanup.sh"
 FINALIZER="$SCRIPT_DIR/finalize-libkrun-ephemeral-runner.sh"
+WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-validation.yml"
+DISPATCHER="$SCRIPT_DIR/../../workflows/agi-cohort-dispatch.yml"
+SHA=0123456789abcdef0123456789abcdef01234567
+RUN_ID=123456789
+RUN_ATTEMPT=2
+RUNNER="agi-libkrun-$SHA-r$RUN_ID-a$RUN_ATTEMPT"
 
-bash -n "$PREPARE"
-bash -n "$ADMISSION"
-bash -n "$FINALIZER"
-grep -Fq '      - main' "$CALLER_WORKFLOW"
-if grep -Fq 'agi/runner-pilot' "$CALLER_WORKFLOW"; then
-  echo "The integrated caller must be bound to protected main." >&2
+for script in "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"; do
+  bash -n "$script"
+done
+
+grep -Fq 'EXPECTED_WORKFLOW_REF=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main' "$PREPARE"
+grep -Fq 'EXPECTED_REF=refs/heads/main' "$PREPARE"
+grep -Fq 'EXPECTED_EVENT=workflow_dispatch' "$PREPARE"
+grep -Fq 'EXPECTED_JOB=test-libkrun' "$PREPARE"
+grep -Fq '[[ "$#" -ne 10' "$PREPARE"
+for field in \
+  runner_registration_id runner_group_name runner_group_id run_id run_attempt \
+  plan_digest manifest_digest workflow_digest test_scope_digest \
+  host_identity_digest source_cleanup_certificate_anchor enrollment_receipt_sha256; do
+  grep -Fq "printf '$field=%s\\n'" "$PREPARE"
+done
+grep -Fq 'ORGANIZATION_URL=https://github.com/ArmDeveloperEcosystem' "$PREPARE"
+grep -Fq 'RUNNER_GROUP_NAME=ecosystem-dashboard-agi' "$PREPARE"
+grep -Fq -- '--runnergroup "$RUNNER_GROUP_NAME"' "$PREPARE"
+grep -Fq -- '--url "$ORGANIZATION_URL"' "$PREPARE"
+grep -Fq 'EXPECTED_RUNNER_GROUP_ID=${10:-}' "$PREPARE"
+grep -Fq 'payload.get("agentId")' "$PREPARE" "$ADMISSION" "$CLEANUP"
+grep -Fq 'install -m 0755 -o root -g root \' "$PREPARE"
+grep -Fq '"$SCRIPT_DIR/attest-agi-cleanup.sh" "$ATTESTER"' "$PREPARE"
+for reviewed_path in \
+  .github/workflows/agi-cohort-dispatch.yml \
+  .github/workflows/agi-libkrun-validation.yml \
+  .github/workflows/test-libkrun.yml \
+  .github/scripts/agi_cohort_contract.py \
+  .github/scripts/agi_compare_results.py \
+  .github/scripts/agi_dispatch_plan.py \
+  .github/scripts/agi_emit_evidence.py \
+  .github/scripts/agi_workflow_inventory.py \
+  .github/runner/agi/cohorts/canary-001.yml; do
+  grep -Fq "  $reviewed_path" "$PREPARE"
+done
+
+if grep -Fq 'source "$ADMISSION_CONFIG"' "$ADMISSION" "$CLEANUP"; then
+  echo "Root admission state must be parsed as data, never sourced as shell." >&2
   exit 1
 fi
-test "$(grep -Fc 'refs/heads/main' "$ADMISSION")" -eq 3
-if grep -Fq 'refs/heads/agi/runner-pilot' "$ADMISSION"; then
-  echo "The admission hook must reject the retired pilot branch." >&2
+for variable in \
+  GITHUB_REPOSITORY GITHUB_SHA GITHUB_WORKFLOW_REF GITHUB_REF GITHUB_EVENT_NAME \
+  GITHUB_JOB GITHUB_RUN_ID GITHUB_RUN_ATTEMPT AGI_PLAN_DIGEST \
+  AGI_MANIFEST_DIGEST AGI_WORKFLOW_DIGEST AGI_TEST_SCOPE_DIGEST; do
+  grep -Fq "\${$variable:-}" "$ADMISSION"
+done
+grep -Fq 'set(inputs) != {"reviewed_commit_sha"}' "$ADMISSION"
+grep -Fq 'workflow_dispatch payload' "$ADMISSION"
+grep -Fq 'object_pairs_hook=no_duplicates' "$ADMISSION"
+grep -Fq 'allowed_top_level = {' "$ADMISSION"
+grep -Fq 'consumed dispatch schema is not closed' "$ADMISSION"
+
+PAYLOAD_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-admission-payload.XXXXXXXX")
+trap 'rm -rf "$PAYLOAD_FIXTURE"' EXIT HUP INT TERM
+awk '
+  $0 == "# BEGIN_WORKFLOW_EVENT_VALIDATOR" { marker = 1; next }
+  marker && $0 == "import json" { capture = 1 }
+  capture && $0 == "PY" { exit }
+  capture { print }
+' "$ADMISSION" > "$PAYLOAD_FIXTURE/check.py"
+cat > "$PAYLOAD_FIXTURE/event.json" <<'JSON'
+{"inputs":{"reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567"},"ref":"refs/heads/main","repository":{"full_name":"ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"},"sender":{"login":"ranimandepudi"}}
+JSON
+python3 "$PAYLOAD_FIXTURE/check.py" \
+  "$PAYLOAD_FIXTURE/event.json" \
+  "$RUNNER" "$SHA" "$RUN_ID" "$RUN_ATTEMPT" \
+  refs/heads/main ArmDeveloperEcosystem/ecosystem-dashboard-for-arm ranimandepudi
+
+expect_payload_failure() {
+  local label=$1 payload=$2
+  if python3 "$PAYLOAD_FIXTURE/check.py" \
+    "$payload" \
+    "$RUNNER" "$SHA" "$RUN_ID" "$RUN_ATTEMPT" \
+    refs/heads/main ArmDeveloperEcosystem/ecosystem-dashboard-for-arm ranimandepudi \
+    >/dev/null 2>&1; then
+    echo "Expected workflow_dispatch payload rejection: $label" >&2
+    exit 1
+  fi
+}
+cat > "$PAYLOAD_FIXTURE/push-shaped.json" <<'JSON'
+{"after":"0123456789abcdef0123456789abcdef01234567","inputs":{"reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567"},"ref":"refs/heads/main","repository":{"full_name":"ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"},"sender":{"login":"ranimandepudi"}}
+JSON
+expect_payload_failure push-shaped "$PAYLOAD_FIXTURE/push-shaped.json"
+cat > "$PAYLOAD_FIXTURE/extra-input.json" <<'JSON'
+{"inputs":{"extra":"unreviewed","reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567"},"ref":"refs/heads/main","repository":{"full_name":"ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"},"sender":{"login":"ranimandepudi"}}
+JSON
+expect_payload_failure extra-input "$PAYLOAD_FIXTURE/extra-input.json"
+cat > "$PAYLOAD_FIXTURE/duplicate-nested-key.json" <<'JSON'
+{"inputs":{"reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567","reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567"},"ref":"refs/heads/main","repository":{"full_name":"ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"},"sender":{"login":"ranimandepudi"}}
+JSON
+expect_payload_failure duplicate-nested-key "$PAYLOAD_FIXTURE/duplicate-nested-key.json"
+cat > "$PAYLOAD_FIXTURE/unknown-top-level.json" <<'JSON'
+{"inputs":{"reviewed_commit_sha":"0123456789abcdef0123456789abcdef01234567"},"ref":"refs/heads/main","repository":{"full_name":"ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"},"sender":{"login":"ranimandepudi"},"unreviewed":{"value":true}}
+JSON
+expect_payload_failure unknown-top-level "$PAYLOAD_FIXTURE/unknown-top-level.json"
+ln -s "$PAYLOAD_FIXTURE/event.json" "$PAYLOAD_FIXTURE/event-link.json"
+expect_payload_failure symlink "$PAYLOAD_FIXTURE/event-link.json"
+
+python3 "$PAYLOAD_FIXTURE/check.py" \
+  "$PAYLOAD_FIXTURE/event.json" \
+  "agi-libkrun-$SHA-r$RUN_ID-a3" "$SHA" "$RUN_ID" 3 \
+  refs/heads/main ArmDeveloperEcosystem/ecosystem-dashboard-for-arm ranimandepudi
+python3 "$PAYLOAD_FIXTURE/check.py" \
+  "$PAYLOAD_FIXTURE/event.json" \
+  "agi-libkrun-$SHA-r987654321-a$RUN_ATTEMPT" "$SHA" 987654321 "$RUN_ATTEMPT" \
+  refs/heads/main ArmDeveloperEcosystem/ecosystem-dashboard-for-arm ranimandepudi
+if python3 "$PAYLOAD_FIXTURE/check.py" \
+  "$PAYLOAD_FIXTURE/event.json" \
+  "$RUNNER" "$SHA" "$RUN_ID" 3 \
+  refs/heads/main ArmDeveloperEcosystem/ecosystem-dashboard-for-arm ranimandepudi \
+  >/dev/null 2>&1; then
+  echo "Same-SHA reruns must not reuse a runner identity across attempts." >&2
   exit 1
 fi
-grep -Fq 'EXPECTED_HOST=${AGI_EXPECTED_HOST:-}' "$FINALIZER"
-grep -Fq 'KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-}' "$FINALIZER"
-if grep -Eq '(^|[^0-9])10\.118\.46\.33([^0-9]|$)|ranman01@' "$FINALIZER"; then
-  echo "The integrated finalizer must not embed a personal account or CRB address." >&2
+rm -rf "$PAYLOAD_FIXTURE"
+trap - EXIT HUP INT TERM
+
+grep -Fq 'schema=arm-dashboard-agi-root-cleanup' "$CLEANUP"
+grep -Fq 'ipc_cleanup=verified' "$CLEANUP"
+grep -Fq 'permanent_restart=requested' "$CLEANUP"
+grep -Fq 'Refusing to replace an existing cleanup certificate.' "$CLEANUP"
+grep -Fq 'source_cleanup_certificate_sha256' "$ATTESTER"
+grep -Fq 'enrollment_receipt_sha256' "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"
+grep -Fq 'runner_group_id' "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"
+grep -Fq 'runner_registration_id' "$ATTESTER" "$FINALIZER"
+grep -Fq 'cleanup_attestation_json=' "$ATTESTER"
+grep -Fq -- '--retire-output' "$ATTESTER" "$FINALIZER"
+grep -Fq 'orgs/$ORGANIZATION/actions/runners/$RUNNER_REGISTRATION_ID' "$FINALIZER"
+grep -Fq 'orgs/$ORGANIZATION/actions/runner-groups/$RUNNER_GROUP_ID/runners' "$FINALIZER"
+grep -Fq 'orgs/$ORGANIZATION/actions/runner-groups' "$FINALIZER"
+grep -Fq 'runner_registration_state=$RUNNER_REGISTRATION_STATE' "$FINALIZER"
+grep -Fq 'if [[ "$RUNNER_REGISTRATION_STATE" == present_in_protected_group ]]; then' "$FINALIZER"
+grep -Fq 'remote_runner_cleanup=already_absent' "$FINALIZER"
+grep -Fq 'remote_runner_absence=verified' "$FINALIZER"
+grep -Fq 'EXPECTED_EVENT=workflow_dispatch' "$ATTESTER"
+grep -Fq '"workflow_ref": "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main"' "$FINALIZER"
+grep -Fq '"event_name": "workflow_dispatch"' "$FINALIZER"
+grep -Fq 'descriptor = os.open(output, flags, 0o600)' "$FINALIZER"
+grep -Fq 'os.fchmod(descriptor, 0o444)' "$FINALIZER"
+grep -Fq 'os.fsync(descriptor)' "$FINALIZER"
+grep -Eq '^  test-libkrun:$' "$WORKFLOW"
+grep -Fq 'on:' "$DISPATCHER"
+grep -Fq 'workflow_dispatch:' "$DISPATCHER"
+
+ARGUMENT_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-finalizer-arguments.XXXXXXXX")
+trap 'rm -rf "$ARGUMENT_FIXTURE"' EXIT HUP INT TERM
+awk '
+  { print }
+  $0 == "# END_FINALIZER_ARGUMENT_VALIDATION" { print "exit 0"; exit }
+' "$FINALIZER" > "$ARGUMENT_FIXTURE/validate.sh"
+digest=$(printf '%064d' 0 | tr 0 a)
+bash "$ARGUMENT_FIXTURE/validate.sh" \
+  "$RUNNER" 2468 1357 "$digest" "$digest" "$digest" \
+  "$RUN_ID" "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest"
+if bash "$ARGUMENT_FIXTURE/validate.sh" \
+  "$RUNNER" 2468 1357 "$digest" "$digest" "$digest" \
+  987654321 "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest" \
+  >/dev/null 2>&1; then
+  echo "The finalizer must reject a runner identity bound to another run." >&2
   exit 1
 fi
-FINALIZER_ERROR=$(mktemp)
-trap 'rm -f "$FINALIZER_ERROR"' EXIT
-if "$FINALIZER" agi-libkrun-0000000000000000000000000000000000000000 \
-  >"$FINALIZER_ERROR" 2>&1; then
-  echo "The finalizer must reject an implicit AGI host." >&2
+rm -rf "$ARGUMENT_FIXTURE"
+trap - EXIT HUP INT TERM
+
+CLASSIFIER_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-registration-classifier.XXXXXXXX")
+trap 'rm -rf "$CLASSIFIER_FIXTURE"' EXIT HUP INT TERM
+awk '
+  $0 == "# BEGIN_EPHEMERAL_REGISTRATION_CLASSIFIER" { capture = 1; next }
+  capture && $0 == "# END_EPHEMERAL_REGISTRATION_CLASSIFIER" { exit }
+  capture { print }
+' "$FINALIZER" > "$CLASSIFIER_FIXTURE/classifier.sh"
+present_row=$'2468\t'"$RUNNER"$'\toffline\tfalse'
+test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$present_row")" \
+  = present_in_protected_group
+test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "" ""' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER")" \
+  = automatically_removed
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "" "$3"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$present_row" \
+  >/dev/null 2>&1; then
+  echo "A registration outside the protected group must fail closed." >&2
   exit 1
 fi
-grep -Fq 'AGI host and AGI_EXPECTED_HOST must both be supplied explicitly.' \
-  "$FINALIZER_ERROR"
-if AGI_EXPECTED_HOST=operator@agi.example \
-  "$FINALIZER" agi-libkrun-0000000000000000000000000000000000000000 \
-    operator@agi.example >"$FINALIZER_ERROR" 2>&1; then
-  echo "The finalizer must reject an implicit known-hosts file." >&2
+mismatched_row=$'2468\tagi-libkrun-wrong-name\toffline\tfalse'
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$mismatched_row" \
+  >/dev/null 2>&1; then
+  echo "A mismatched registration identity must fail closed." >&2
   exit 1
 fi
-grep -Fq 'Pinned SSH known-hosts file is unavailable:' "$FINALIZER_ERROR"
+duplicate_rows="$present_row"$'\n'"$present_row"
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$duplicate_rows" \
+  >/dev/null 2>&1; then
+  echo "Duplicate runner registrations must fail closed." >&2
+  exit 1
+fi
+rm -rf "$CLASSIFIER_FIXTURE"
+trap - EXIT HUP INT TERM
+
 test "$(grep -c '^TemporaryFileSystem=' "$PREPARE")" -eq 8
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
@@ -83,11 +255,73 @@ grep -Fq 'JOB_GID=$(id -g "$JOB_USER")' "$PREPARE"
 grep -Fq 'WORK_GID=$(getent group "$WORK_GROUP" | cut -d: -f3)' "$PREPARE"
 grep -Fq 'systemd-analyze verify "/etc/systemd/system/$SERVICE"' "$PREPARE"
 
+group_line=$(grep -nF 'groupadd --system "$RUNNER_GROUP"' "$PREPARE" | cut -d: -f1)
+temp_line=$(grep -nF 'temporary=$(mktemp /etc/agi-libkrun-admission.conf.tmp.XXXXXXXX)' "$PREPARE" | cut -d: -f1)
+chown_line=$(grep -nF '&& chown "root:$RUNNER_GROUP" "$temporary"' "$PREPARE" | cut -d: -f1)
+rename_line=$(grep -nF '&& mv "$temporary" "$ADMISSION_CONFIG"' "$PREPARE" | cut -d: -f1)
+[[ "$group_line" -lt "$temp_line" && "$temp_line" -lt "$chown_line" \
+  && "$chown_line" -lt "$rename_line" ]] || {
+  echo "Admission configuration must be published atomically after its group exists." >&2
+  exit 1
+}
+if grep -Fq '> "$ADMISSION_CONFIG"' "$PREPARE"; then
+  echo "Admission configuration must never be written directly at its final path." >&2
+  exit 1
+fi
+grep -Fq 'os.open(temporary, flags, 0o600)' "$PREPARE"
+grep -Fq 'os.fchmod(descriptor, 0o444)' "$PREPARE"
+grep -Fq 'Unretired AGI lifecycle evidence exists' "$PREPARE"
+
 grep -Fq 'KillMode=control-group' "$PREPARE"
 grep -Fq 'RuntimeMaxSec=45min' "$PREPARE"
 grep -Fq 'Restart=no' "$PREPARE"
 grep -Fq 'RestrictSUIDSGID=true' "$PREPARE"
 grep -Fq 'ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE' \
   "$PREPARE"
+
+grep -Fq 'LIFECYCLE_LOCK=/run/lock/agi-libkrun-lifecycle.lock' "$PREPARE"
+grep -Fq 'LOCK_FILE=/run/lock/agi-libkrun-lifecycle.lock' "$CLEANUP"
+grep -Fq 'DEFAULT_LIFECYCLE_LOCK=/run/lock/agi-libkrun-lifecycle.lock' "$ATTESTER"
+grep -Fq 'flock -w 30 9' "$PREPARE" "$CLEANUP"
+grep -Fq '"$ATTEST_FLOCK" -w 30 9' "$ATTESTER"
+test "$(grep -Fc 'flock -u 9' "$PREPARE")" -eq 2
+if command -v flock >/dev/null 2>&1; then
+  LOCK_FIXTURE=$(mktemp "${TMPDIR:-/tmp}/agi-cleanup-lock.XXXXXXXX")
+  exec 8>"$LOCK_FIXTURE"
+  flock 8
+  if flock -w 1 "$LOCK_FIXTURE" true; then
+    echo "Cleanup lock contention must fail closed." >&2
+    exit 1
+  fi
+  exec 8>&-
+  rm -f "$LOCK_FIXTURE"
+else
+  LOCK_FIXTURE=$(mktemp "${TMPDIR:-/tmp}/agi-cleanup-lock.XXXXXXXX")
+  python3 - "$LOCK_FIXTURE" <<'PY'
+import fcntl
+import subprocess
+import sys
+
+path = sys.argv[1]
+with open(path, "w", encoding="ascii") as lock_file:
+    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl,sys; f=open(sys.argv[1],'w'); "
+            "\ntry: fcntl.flock(f.fileno(), fcntl.LOCK_EX|fcntl.LOCK_NB)"
+            "\nexcept BlockingIOError: raise SystemExit(0)"
+            "\nraise SystemExit(1)",
+            path,
+        ],
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise SystemExit("Cleanup lock contention did not fail closed")
+PY
+  rm -f "$LOCK_FIXTURE"
+  echo "lock_contention_fixture=verified_fcntl"
+fi
 
 echo "libkrun_runner_startup_contract=verified"

@@ -54,7 +54,6 @@ _PATH_SEGMENT_RE = re.compile(
 _MANIFEST_KEYS = {
     "schema",
     "version",
-    "repository_sha",
     "execution_lane",
     "publishable",
     "packages",
@@ -188,7 +187,6 @@ def validate_manifest(payload: object) -> dict[str, Any]:
     if type(manifest["version"]) is not int or manifest["version"] != MANIFEST_VERSION:
         raise ContractError("manifest version is unsupported")
 
-    repository_sha = _validate_sha(manifest["repository_sha"], "repository_sha")
     if manifest["execution_lane"] != EXECUTION_LANE:
         raise ContractError("execution_lane is unsupported")
     if manifest["publishable"] is not False:
@@ -212,7 +210,6 @@ def validate_manifest(payload: object) -> dict[str, Any]:
     return {
         "schema": MANIFEST_SCHEMA,
         "version": MANIFEST_VERSION,
-        "repository_sha": repository_sha,
         "execution_lane": EXECUTION_LANE,
         "publishable": False,
         "packages": packages,
@@ -231,9 +228,6 @@ def validate_cohort(
     expected_sha = _validate_sha(
         expected_repository_sha, "expected_repository_sha"
     )
-    if normalized["repository_sha"] != expected_sha:
-        raise ContractError("manifest repository_sha does not match trusted SHA")
-
     root = _resolve_repository_root(repository_root)
     _verify_repository_checkout(root, expected_sha)
     references: list[dict[str, Any]] = []
@@ -267,7 +261,11 @@ def validate_cohort(
             }
         )
     _verify_repository_checkout(root, expected_sha)
-    return {"manifest": normalized, "references": references}
+    return {
+        "manifest": normalized,
+        "repository_sha": expected_sha,
+        "references": references,
+    }
 
 
 def build_plan(
@@ -307,7 +305,7 @@ def _build_plan(validated: Mapping[str, Any]) -> dict[str, Any]:
         "version": PLAN_VERSION,
         "manifest_sha256": manifest_sha256(manifest),
         "referenced_files_sha256": _references_sha256(references),
-        "repository_sha": manifest["repository_sha"],
+        "repository_sha": validated["repository_sha"],
         "execution_lane": EXECUTION_LANE,
         "publishable": False,
         "max_parallel": 1,
@@ -778,7 +776,7 @@ def _main(arguments: Sequence[str]) -> int:
             "referenced_files_sha256": _references_sha256(
                 validated["references"]
             ),
-            "repository_sha": validated["manifest"]["repository_sha"],
+            "repository_sha": validated["repository_sha"],
             "package_count": len(validated["manifest"]["packages"]),
             "referenced_file_count": _reference_count(validated["references"]),
         }

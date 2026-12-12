@@ -20,7 +20,6 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = SCRIPT_ROOT / "agi_cohort_contract.py"
 CANARY = REPOSITORY_ROOT / ".github/runner/agi/cohorts/canary-001.yml"
 SCHEMA = REPOSITORY_ROOT / ".github/runner/agi/cohort-manifest.schema.json"
-INTEGRATION_SHA = "e4b4827cd0b9201c14bbfb4f7b92d3c16bbc6616"
 sys.path.insert(0, str(SCRIPT_ROOT))
 
 import agi_cohort_contract as contract  # noqa: E402
@@ -30,7 +29,6 @@ def valid_manifest(slug: str = "alpha") -> dict[str, object]:
     return {
         "schema": contract.MANIFEST_SCHEMA,
         "version": contract.MANIFEST_VERSION,
-        "repository_sha": INTEGRATION_SHA,
         "execution_lane": contract.EXECUTION_LANE,
         "publishable": False,
         "packages": [
@@ -96,7 +94,6 @@ class AgiCohortContractTests(unittest.TestCase):
         self.manifest = valid_manifest()
         materialize_references(self.root, self.manifest)
         self.repository_sha = initialize_repository(self.root)
-        self.manifest["repository_sha"] = self.repository_sha
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -130,7 +127,6 @@ class AgiCohortContractTests(unittest.TestCase):
         run_git(self.root, "add", "--all")
         run_git(self.root, "commit", "--quiet", "-m", message)
         self.repository_sha = run_git(self.root, "rev-parse", "HEAD")
-        self.manifest["repository_sha"] = self.repository_sha
         return self.repository_sha
 
     def write_manifest(self, manifest: object | None = None) -> Path:
@@ -146,7 +142,7 @@ class AgiCohortContractTests(unittest.TestCase):
 
     def test_checked_in_canary_names_one_versioned_adapter_and_real_files(self) -> None:
         manifest = contract.load_manifest(CANARY)
-        self.assertEqual(INTEGRATION_SHA, manifest["repository_sha"])
+        self.assertNotIn("repository_sha", manifest)
         self.assertEqual(1, len(manifest["packages"]))
         package = manifest["packages"][0]
         self.assertEqual("agi-libkrun-v1", package["adapter"])
@@ -263,10 +259,10 @@ class AgiCohortContractTests(unittest.TestCase):
         for reference in references:
             self.assertRegex(reference["sha256"], r"\A[0-9a-f]{64}\Z")
 
-    def test_valid_but_wrong_repository_sha_is_rejected(self) -> None:
+    def test_trusted_sha_must_match_the_reviewed_checkout(self) -> None:
         self.assert_context_rejected(
             self.manifest,
-            "does not match trusted SHA",
+            "HEAD does not match expected_repository_sha",
             expected_sha="b" * 40,
         )
 
@@ -302,7 +298,6 @@ class AgiCohortContractTests(unittest.TestCase):
         replacement_sha = self.commit_changes("replacement object fixture")
         run_git(self.root, "reset", "--hard", original_sha)
         self.repository_sha = original_sha
-        self.manifest["repository_sha"] = original_sha
         run_git(self.root, "replace", original_sha, replacement_sha)
 
         self.assertEqual(
@@ -536,7 +531,6 @@ class AgiCohortContractTests(unittest.TestCase):
     def test_yaml_alias_is_rejected(self) -> None:
         text = """schema: arm-dashboard-agi-cohort
 version: 1
-repository_sha: e4b4827cd0b9201c14bbfb4f7b92d3c16bbc6616
 execution_lane: agi-ubuntu-26.04
 publishable: false
 packages:
@@ -656,8 +650,6 @@ packages:
         mutations = (
             ("schema", "other", "schema"),
             ("version", 2, "version"),
-            ("repository_sha", "A" * 40, "lowercase Git SHA"),
-            ("repository_sha", "a" * 39, "lowercase Git SHA"),
             ("execution_lane", "ubuntu-24.04-arm", "execution_lane"),
             ("publishable", True, "publishable"),
             ("publishable", 0, "publishable"),
@@ -765,7 +757,7 @@ packages:
         )
         self.assertEqual(1, result.returncode)
         self.assertEqual("", result.stdout)
-        self.assertIn("does not match trusted SHA", result.stderr)
+        self.assertIn("HEAD does not match expected_repository_sha", result.stderr)
 
 
 if __name__ == "__main__":

@@ -3,15 +3,23 @@ name: AGI sidecar foundation CI
 on:
   pull_request:
     paths:
-      - .github/runner/agi/cohort-manifest.schema.json
-      - .github/runner/agi/cohorts/**
+      - .github/runner/agi/**
       - .github/scripts/agi_cohort_contract.py
       - .github/scripts/agi_compare_results.py
+      - .github/scripts/agi_dispatch_plan.py
+      - .github/scripts/agi_emit_evidence.py
+      - .github/scripts/agi_finalize_evidence.py
       - .github/scripts/agi_workflow_inventory.py
       - .github/scripts/requirements-exact-run.txt
       - .github/scripts/tests/test_agi_cohort_contract.py
+      - .github/scripts/tests/test_agi_cohort_dispatch_workflow.py
       - .github/scripts/tests/test_agi_compare_results.py
+      - .github/scripts/tests/test_agi_dispatch_plan.py
+      - .github/scripts/tests/test_agi_emit_evidence.py
+      - .github/scripts/tests/test_agi_finalize_evidence.py
       - .github/scripts/tests/test_agi_workflow_inventory.py
+      - .github/workflows/agi-cohort-dispatch.yml
+      - .github/workflows/agi-libkrun-validation.yml
       - .github/workflows/agi-sidecar-foundation-ci.yml
       - .github/workflows/test-*.yml
       - .github/workflows/test-*.yaml
@@ -19,15 +27,23 @@ on:
     branches:
       - main
     paths:
-      - .github/runner/agi/cohort-manifest.schema.json
-      - .github/runner/agi/cohorts/**
+      - .github/runner/agi/**
       - .github/scripts/agi_cohort_contract.py
       - .github/scripts/agi_compare_results.py
+      - .github/scripts/agi_dispatch_plan.py
+      - .github/scripts/agi_emit_evidence.py
+      - .github/scripts/agi_finalize_evidence.py
       - .github/scripts/agi_workflow_inventory.py
       - .github/scripts/requirements-exact-run.txt
       - .github/scripts/tests/test_agi_cohort_contract.py
+      - .github/scripts/tests/test_agi_cohort_dispatch_workflow.py
       - .github/scripts/tests/test_agi_compare_results.py
+      - .github/scripts/tests/test_agi_dispatch_plan.py
+      - .github/scripts/tests/test_agi_emit_evidence.py
+      - .github/scripts/tests/test_agi_finalize_evidence.py
       - .github/scripts/tests/test_agi_workflow_inventory.py
+      - .github/workflows/agi-cohort-dispatch.yml
+      - .github/workflows/agi-libkrun-validation.yml
       - .github/workflows/agi-sidecar-foundation-ci.yml
       - .github/workflows/test-*.yml
       - .github/workflows/test-*.yaml
@@ -43,7 +59,6 @@ env:
   LC_ALL: C.UTF-8
   PYTHONDONTWRITEBYTECODE: "1"
   TZ: UTC
-  REVIEWED_INTEGRATION_SHA: e4b4827cd0b9201c14bbfb4f7b92d3c16bbc6616
 
 jobs:
   validate-sidecar-contracts:
@@ -75,24 +90,39 @@ jobs:
         run: |
           set -euo pipefail
           python3 .github/scripts/tests/test_agi_cohort_contract.py
+          python3 .github/scripts/tests/test_agi_cohort_dispatch_workflow.py
           python3 .github/scripts/tests/test_agi_compare_results.py
+          python3 .github/scripts/tests/test_agi_dispatch_plan.py
+          python3 .github/scripts/tests/test_agi_emit_evidence.py
+          python3 .github/scripts/tests/test_agi_finalize_evidence.py
           python3 .github/scripts/tests/test_agi_workflow_inventory.py
+          bash .github/runner/agi/test-attest-agi-cleanup.sh
+          bash .github/runner/agi/test-libkrun-runner-startup.sh
 
-      - name: Validate canary against exact reviewed bytes
+      - name: Lint AGI runner controls
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$REVIEWED_INTEGRATION_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags --depth=1 origin "$REVIEWED_INTEGRATION_SHA"
-          reviewed_root="$RUNNER_TEMP/reviewed-integration"
-          git worktree add --detach "$reviewed_root" "$REVIEWED_INTEGRATION_SHA"
-          test "$(git -C "$reviewed_root" rev-parse HEAD)" = \
-            "$REVIEWED_INTEGRATION_SHA"
-          test -z "$(git -C "$reviewed_root" status --porcelain=v1 --untracked-files=all)"
+          shellcheck .github/runner/agi/*.sh
+
+      - name: Validate commit-agnostic canary against candidate HEAD
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_sha="$(git rev-parse --verify 'HEAD^{commit}')"
+          [[ "$candidate_sha" =~ ^[0-9a-f]{40}$ ]]
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
           python3 .github/scripts/agi_cohort_contract.py validate \
             --manifest .github/runner/agi/cohorts/canary-001.yml \
-            --expected-repository-sha "$REVIEWED_INTEGRATION_SHA" \
-            --repository-root "$reviewed_root"
+            --expected-repository-sha "$candidate_sha" \
+            --repository-root .
+          python3 .github/scripts/agi_cohort_contract.py plan \
+            --manifest .github/runner/agi/cohorts/canary-001.yml \
+            --expected-repository-sha "$candidate_sha" \
+            --repository-root . > "$RUNNER_TEMP/candidate-cohort-plan.json"
+          jq -e --arg sha "$candidate_sha" \
+            '.repository_sha == $sha and .publishable == false' \
+            "$RUNNER_TEMP/candidate-cohort-plan.json"
 
       - name: Verify deterministic inventory
         shell: bash
@@ -136,5 +166,8 @@ jobs:
           tar --extract --gzip --file "$archive" \
             --directory "$RUNNER_TEMP" actionlint
           chmod 0755 "$binary"
-          "$binary" -shellcheck= \
-            .github/workflows/agi-sidecar-foundation-ci.yml
+          "$binary" -config-file /dev/null -shellcheck= \
+            .github/workflows/agi-sidecar-foundation-ci.yml \
+            .github/workflows/agi-cohort-dispatch.yml \
+            .github/workflows/agi-libkrun-validation.yml \
+            .github/workflows/test-libkrun.yml
