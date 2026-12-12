@@ -21,6 +21,11 @@ This proves the exact version and behavior exercised on that AGI environment.
 It does not establish Ubuntu 24.04 parity, guest boot, KVM execution, a
 historical minimum version, or broad package-workflow compatibility.
 
+Operators must follow
+[`AGI_RUNNER_OPERATIONS.md`](AGI_RUNNER_OPERATIONS.md) for the exact bounded
+dispatch, preparation, approval, cleanup, evidence-finalization, and recovery
+procedure. The policy summary below is not a substitute for that procedure.
+
 ## Environment
 
 - Architecture: `aarch64`

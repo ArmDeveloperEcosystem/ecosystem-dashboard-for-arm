@@ -162,7 +162,9 @@ reviewed_paths=(
   .github/runner/agi/libkrun-packages.ubuntu-26.04.lock
   .github/runner/agi/libkrun-api-probe.py
   .github/runner/agi/libkrun-consumer.c
+  .github/runner/agi/lease-libkrun-registration-token.sh
   .github/runner/agi/prepare-libkrun-ephemeral-runner.sh
+  .github/runner/agi/stage-libkrun-registration-token.py
   .github/runner/agi/cohort-manifest.schema.json
   .github/runner/agi/cohorts/canary-001.yml
   .github/runner/agi/test-libkrun-runner-startup.sh
@@ -174,6 +176,7 @@ reviewed_paths=(
   .github/scripts/agi_compare_results.py
   .github/scripts/agi_dispatch_plan.py
   .github/scripts/agi_emit_evidence.py
+  .github/scripts/agi_operator_contract.py
   .github/scripts/agi_workflow_inventory.py
   .github/scripts/requirements-exact-run.txt
   .github/workflows/agi-cohort-dispatch.yml

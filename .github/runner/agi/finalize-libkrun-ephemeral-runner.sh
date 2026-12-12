@@ -17,8 +17,8 @@ PLAN_DIGEST=${9:-}
 MANIFEST_DIGEST=${10:-}
 WORKFLOW_DIGEST=${11:-}
 TEST_SCOPE_DIGEST=${12:-}
-AGI_HOST=${13:-ranman01@10.118.46.33}
-EXPECTED_HOST=ranman01@10.118.46.33
+AGI_HOST=${13:-}
+EXPECTED_HOST_ADDRESS=10.118.46.33
 KNOWN_HOSTS_FILE=${AGI_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}
 LOCAL_ATTESTATION_OUTPUT=${AGI_CLEANUP_ATTESTATION_OUTPUT:-"$(pwd -P)/agi-cleanup-attestation-$RUN_ID-$RUN_ATTEMPT.json"}
 
@@ -27,11 +27,11 @@ usage() {
     "Usage: $0 agi-libkrun-<40-hex>-r<run-id>-a<attempt> <registration-id> \\" \
     "  <runner-group-id> <enrollment-receipt-sha256> <host-identity-sha256> \\" \
     "  <source-certificate-anchor> <run-id> <run-attempt> <plan-sha256> <manifest-sha256> \\" \
-    '  <workflow-sha256> <test-scope-sha256> [host]' >&2
+    '  <workflow-sha256> <test-scope-sha256> <non-root-user@10.118.46.33>' >&2
 }
 
 # BEGIN_FINALIZER_ARGUMENT_VALIDATION
-if [[ "$#" -lt 12 || "$#" -gt 13 ]]; then
+if [[ "$#" -ne 13 ]]; then
   usage
   exit 1
 fi
@@ -76,10 +76,20 @@ for command_name in gh ssh python3 mktemp; do
     exit 1
   }
 done
-if [[ "$AGI_HOST" != "$EXPECTED_HOST" ]]; then
-  echo "Refusing to certify an unexpected AGI host: $AGI_HOST" >&2
+# BEGIN_FINALIZER_HOST_VALIDATION
+if [[ "$AGI_HOST" != *@* || "$AGI_HOST" == *@*@* ]]; then
+  echo "The AGI host must use an explicit non-root user and pinned address." >&2
   exit 1
 fi
+AGI_REMOTE_USER=${AGI_HOST%@*}
+AGI_REMOTE_ADDRESS=${AGI_HOST#*@}
+if [[ ! "$AGI_REMOTE_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ \
+  || "$AGI_REMOTE_USER" == root \
+  || "$AGI_REMOTE_ADDRESS" != "$EXPECTED_HOST_ADDRESS" ]]; then
+  echo "Refusing to certify an unexpected AGI operator or host: $AGI_HOST" >&2
+  exit 1
+fi
+# END_FINALIZER_HOST_VALIDATION
 if [[ ! -r "$KNOWN_HOSTS_FILE" ]]; then
   echo "Pinned SSH known-hosts file is unavailable: $KNOWN_HOSTS_FILE" >&2
   exit 1

@@ -277,6 +277,13 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
     if "agi_dispatch_plan.py" not in planner or \
             "--manifest dispatcher/.github/runner/agi/cohorts/canary-001.yml" not in planner:
         raise WorkflowContractError("dispatch must use the trusted static planner and cohort")
+    for fragment in (
+        'sha256sum "$RUNNER_TEMP/agi-dispatch-plan.json"',
+        "[[ \"$plan_digest\" =~ ^[0-9a-f]{64}$ ]]",
+        "agi-dispatch-plan.json.sha256",
+    ):
+        if fragment not in planner:
+            raise WorkflowContractError("dispatch plan lacks its canonical checksum sidecar")
     provenance = step_by_name(
         workflow, "plan", "Prove local reusable workflow provenance"
     ).get("run", "")
@@ -374,6 +381,35 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
     ):
         if name not in plan_outputs:
             raise WorkflowContractError(f"dispatch plan omits {name}")
+
+    plan_upload = step_by_name(
+        workflow, "plan", "Upload canonical operator dispatch plan"
+    )
+    if plan_upload.get("uses") != f"actions/upload-artifact@{UPLOAD_ARTIFACT_SHA}":
+        raise WorkflowContractError("operator plan upload action is not pinned")
+    plan_upload_with = plan_upload.get("with", {})
+    expected_plan_upload = {
+        "name": "agi-dispatch-plan-${{ github.run_id }}-${{ github.run_attempt }}",
+        "if-no-files-found": "error",
+        "retention-days": 1,
+        "overwrite": False,
+        "include-hidden-files": False,
+    }
+    for name, expected in expected_plan_upload.items():
+        if plan_upload_with.get(name) != expected:
+            raise WorkflowContractError(
+                f"operator plan artifact has unsafe {name} configuration"
+            )
+    plan_upload_paths = {
+        line.strip()
+        for line in str(plan_upload_with.get("path", "")).splitlines()
+        if line.strip()
+    }
+    if plan_upload_paths != {
+        "${{ runner.temp }}/agi-dispatch-plan.json",
+        "${{ runner.temp }}/agi-dispatch-plan.json.sha256",
+    }:
+        raise WorkflowContractError("operator plan artifact path is not closed")
 
     ubuntu = workflow["jobs"].get("ubuntu-reference", {})
     agi = workflow["jobs"].get("agi-validation", {})

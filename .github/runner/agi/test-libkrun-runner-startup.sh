@@ -8,14 +8,17 @@ ADMISSION="$SCRIPT_DIR/admit-libkrun-job.sh"
 CLEANUP="$SCRIPT_DIR/cleanup-libkrun-ephemeral-runner.sh"
 ATTESTER="$SCRIPT_DIR/attest-agi-cleanup.sh"
 FINALIZER="$SCRIPT_DIR/finalize-libkrun-ephemeral-runner.sh"
+TOKEN_LEASE="$SCRIPT_DIR/lease-libkrun-registration-token.sh"
 WORKFLOW="$SCRIPT_DIR/../../workflows/agi-libkrun-validation.yml"
 DISPATCHER="$SCRIPT_DIR/../../workflows/agi-cohort-dispatch.yml"
+OPERATIONS="$SCRIPT_DIR/../../AGI_RUNNER_OPERATIONS.md"
 SHA=0123456789abcdef0123456789abcdef01234567
 RUN_ID=123456789
 RUN_ATTEMPT=2
 RUNNER="agi-libkrun-$SHA-r$RUN_ID-a$RUN_ATTEMPT"
 
-for script in "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"; do
+for script in \
+  "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER" "$TOKEN_LEASE"; do
   bash -n "$script"
 done
 
@@ -46,10 +49,17 @@ for reviewed_path in \
   .github/scripts/agi_compare_results.py \
   .github/scripts/agi_dispatch_plan.py \
   .github/scripts/agi_emit_evidence.py \
+  .github/scripts/agi_operator_contract.py \
   .github/scripts/agi_workflow_inventory.py \
+  .github/runner/agi/stage-libkrun-registration-token.py \
+  .github/runner/agi/lease-libkrun-registration-token.sh \
   .github/runner/agi/cohorts/canary-001.yml; do
   grep -Fq "  $reviewed_path" "$PREPARE"
 done
+grep -Fq 'trap cleanup EXIT' "$TOKEN_LEASE"
+grep -Fq "trap 'exit 1' HUP INT TERM" "$TOKEN_LEASE"
+grep -Fq -- '--cleanup-lease --missing-ok' "$TOKEN_LEASE"
+grep -Fq 'Token promotion was not acknowledged within 180 seconds.' "$TOKEN_LEASE"
 
 if grep -Fq 'source "$ADMISSION_CONFIG"' "$ADMISSION" "$CLEANUP"; then
   echo "Root admission state must be parsed as data, never sourced as shell." >&2
@@ -149,6 +159,12 @@ grep -Fq 'runner_registration_state=$RUNNER_REGISTRATION_STATE' "$FINALIZER"
 grep -Fq 'if [[ "$RUNNER_REGISTRATION_STATE" == present_in_protected_group ]]; then' "$FINALIZER"
 grep -Fq 'remote_runner_cleanup=already_absent' "$FINALIZER"
 grep -Fq 'remote_runner_absence=verified' "$FINALIZER"
+grep -Fq 'EXPECTED_HOST_ADDRESS=10.118.46.33' "$FINALIZER"
+grep -Fq '"$AGI_REMOTE_USER" == root' "$FINALIZER"
+if grep -Fq 'ranman01@10.118.46.33' "$FINALIZER"; then
+  echo "The finalizer must not depend on a personal SSH identity." >&2
+  exit 1
+fi
 grep -Fq 'EXPECTED_EVENT=workflow_dispatch' "$ATTESTER"
 grep -Fq '"workflow_ref": "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main"' "$FINALIZER"
 grep -Fq '"event_name": "workflow_dispatch"' "$FINALIZER"
@@ -158,6 +174,57 @@ grep -Fq 'os.fsync(descriptor)' "$FINALIZER"
 grep -Eq '^  test-libkrun:$' "$WORKFLOW"
 grep -Fq 'on:' "$DISPATCHER"
 grep -Fq 'workflow_dispatch:' "$DISPATCHER"
+grep -Fq 'deployment-branch-policies' "$OPERATIONS"
+grep -Fq '.restricted_to_workflows' "$OPERATIONS"
+grep -Fq '.selected_workflows | sort' "$OPERATIONS"
+grep -Fq '.repositories[0].full_name' "$OPERATIONS"
+grep -Fq 'git -C "$WORKSTATION_SOURCE" checkout --detach "$REVIEWED_SHA"' \
+  "$OPERATIONS"
+grep -Fq 'python3 "$OPERATOR_TOOL" plan' "$OPERATIONS"
+grep -Fq 'python3 "$OPERATOR_TOOL" preparation' "$OPERATIONS"
+grep -Fq 'python3 "$OPERATOR_TOOL" finalization' "$OPERATIONS"
+grep -Fq 'python3 "$OPERATOR_TOOL" cleanup-only' "$OPERATIONS"
+grep -Fq 'stage-libkrun-registration-token.py' "$OPERATIONS"
+grep -Fq "jq -erj '" "$OPERATIONS"
+grep -Fq '(.token | test("^[!-~]{20,1023}$"))' "$OPERATIONS"
+grep -Fq '.can_admins_bypass' "$OPERATIONS"
+grep -Fq '.prevent_self_review' "$OPERATIONS"
+grep -Fq 'sha256:%s %s' "$OPERATIONS"
+grep -Fq 'sudo -n -l "$ATTESTER"' "$OPERATIONS"
+grep -Fq 'cleanup-verified-no-comparison' "$OPERATIONS"
+grep -Fq 'test "$RUN_CONCLUSION" = success' "$OPERATIONS"
+grep -Fq 'Token lease cleanup did not complete successfully.' "$OPERATIONS"
+grep -Fq 'Token promotion cleanup did not complete successfully.' "$OPERATIONS"
+grep -Fq 'Root-owned registration token cleanup failed.' "$OPERATIONS"
+if grep -Fq 'wait "$TOKEN_LEASE_PID" 2>/dev/null || true' "$OPERATIONS"; then
+  echo "The workstation trap must not suppress lease cleanup failure." >&2
+  exit 1
+fi
+if grep -Fq '>/dev/null 2>&1 || true' "$OPERATIONS"; then
+  echo "The CRB trap must not suppress staged-token cleanup failure." >&2
+  exit 1
+fi
+if grep -Fq 'REGISTRATION_TOKEN=' "$OPERATIONS"; then
+  echo "The operator procedure must stream, not retain, the registration token." >&2
+  exit 1
+fi
+
+TOKEN_STREAM_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-token-stream.XXXXXXXX")
+trap 'rm -rf "$TOKEN_STREAM_FIXTURE"' EXIT HUP INT TERM
+token_value=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-demo
+printf '{"token":"%s"}\n' "$token_value" | \
+  jq -erj 'if (.token|type)=="string" and (.token|test("^[!-~]{20,1023}$")) then .token else error("invalid registration token") end' \
+  > "$TOKEN_STREAM_FIXTURE/actual"
+printf '%s' "$token_value" > "$TOKEN_STREAM_FIXTURE/expected"
+cmp -s "$TOKEN_STREAM_FIXTURE/expected" "$TOKEN_STREAM_FIXTURE/actual"
+rm -rf "$TOKEN_STREAM_FIXTURE"
+trap - EXIT HUP INT TERM
+
+awk '
+  $0 == "```bash" { capture = 1; next }
+  capture && $0 == "```" { capture = 0; next }
+  capture { print }
+' "$OPERATIONS" | bash -n
 
 ARGUMENT_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-finalizer-arguments.XXXXXXXX")
 trap 'rm -rf "$ARGUMENT_FIXTURE"' EXIT HUP INT TERM
@@ -168,15 +235,53 @@ awk '
 digest=$(printf '%064d' 0 | tr 0 a)
 bash "$ARGUMENT_FIXTURE/validate.sh" \
   "$RUNNER" 2468 1357 "$digest" "$digest" "$digest" \
-  "$RUN_ID" "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest"
+  "$RUN_ID" "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest" \
+  github-runner-operator@10.118.46.33
 if bash "$ARGUMENT_FIXTURE/validate.sh" \
   "$RUNNER" 2468 1357 "$digest" "$digest" "$digest" \
   987654321 "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest" \
+  github-runner-operator@10.118.46.33 \
   >/dev/null 2>&1; then
   echo "The finalizer must reject a runner identity bound to another run." >&2
   exit 1
 fi
+if bash "$ARGUMENT_FIXTURE/validate.sh" \
+  "$RUNNER" 2468 1357 "$digest" "$digest" "$digest" \
+  "$RUN_ID" "$RUN_ATTEMPT" "$digest" "$digest" "$digest" "$digest" \
+  >/dev/null 2>&1; then
+  echo "The finalizer must require an explicit operator SSH identity." >&2
+  exit 1
+fi
 rm -rf "$ARGUMENT_FIXTURE"
+trap - EXIT HUP INT TERM
+
+HOST_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-finalizer-host.XXXXXXXX")
+trap 'rm -rf "$HOST_FIXTURE"' EXIT HUP INT TERM
+awk '
+  $0 == "# BEGIN_FINALIZER_HOST_VALIDATION" { capture = 1; next }
+  capture && $0 == "# END_FINALIZER_HOST_VALIDATION" { exit }
+  capture { print }
+' "$FINALIZER" > "$HOST_FIXTURE/validate.sh"
+bash -c '
+  AGI_HOST=github-runner-operator@10.118.46.33
+  EXPECTED_HOST_ADDRESS=10.118.46.33
+  source "$1"
+' _ "$HOST_FIXTURE/validate.sh"
+for rejected_host in \
+  root@10.118.46.33 \
+  github-runner-operator@10.118.46.34 \
+  github-runner-operator \
+  github-runner-operator@10.118.46.33@unexpected; do
+  if bash -c '
+    AGI_HOST=$1
+    EXPECTED_HOST_ADDRESS=10.118.46.33
+    source "$2"
+  ' _ "$rejected_host" "$HOST_FIXTURE/validate.sh" >/dev/null 2>&1; then
+    echo "Expected finalizer host rejection: $rejected_host" >&2
+    exit 1
+  fi
+done
+rm -rf "$HOST_FIXTURE"
 trap - EXIT HUP INT TERM
 
 CLASSIFIER_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-registration-classifier.XXXXXXXX")
