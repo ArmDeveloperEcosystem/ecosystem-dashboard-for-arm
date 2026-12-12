@@ -111,17 +111,19 @@ parse_arguments() {
     "$SOURCE_CERTIFICATE_ANCHOR"; do
     [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || die "expected digest is invalid"
   done
-  ((${#REPOSITORY} <= 200)) \
-    && [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
-    || die "repository is invalid"
+  if ((${#REPOSITORY} > 200)) \
+    || [[ ! "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    die "repository is invalid"
+  fi
   [[ "$REPOSITORY_SHA" =~ ^[a-f0-9]{40}$ ]] || die "repository SHA is invalid"
   [[ "$RUNNER_NAME" == "agi-libkrun-$REPOSITORY_SHA-r$RUN_ID-a$RUN_ATTEMPT" ]] \
     || die "runner identity must bind the repository SHA, run ID and attempt"
-  ((${#OUTPUT} <= 4096)) \
-    && [[ "$OUTPUT" =~ ^/[A-Za-z0-9._/-]+\.json$ \
-      && "$OUTPUT" != */ && "$OUTPUT" != *//* \
-      && "$OUTPUT" != */./* && "$OUTPUT" != */../* ]] \
-    || die "output must be a normalized absolute JSON path"
+  if ((${#OUTPUT} > 4096)) \
+    || [[ ! "$OUTPUT" =~ ^/[A-Za-z0-9._/-]+\.json$ \
+      || "$OUTPUT" == */ || "$OUTPUT" == *//* \
+      || "$OUTPUT" == */./* || "$OUTPUT" == */../* ]]; then
+    die "output must be a normalized absolute JSON path"
+  fi
 }
 
 configure_run_evidence_paths() {
