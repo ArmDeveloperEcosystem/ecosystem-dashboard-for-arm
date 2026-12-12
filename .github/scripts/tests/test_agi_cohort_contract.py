@@ -757,7 +757,7 @@ packages:
         )
         self.assertEqual(1, result.returncode)
         self.assertEqual("", result.stdout)
-        self.assertIn("does not match trusted SHA", result.stderr)
+        self.assertIn("HEAD does not match expected_repository_sha", result.stderr)
 
 
 if __name__ == "__main__":
