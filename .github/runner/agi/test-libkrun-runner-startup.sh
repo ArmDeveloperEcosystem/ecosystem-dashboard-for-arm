@@ -15,7 +15,42 @@ OPERATIONS="$SCRIPT_DIR/../../AGI_RUNNER_OPERATIONS.md"
 SHA=0123456789abcdef0123456789abcdef01234567
 RUN_ID=123456789
 RUN_ATTEMPT=2
-RUNNER="agi-libkrun-$SHA-r$RUN_ID-a$RUN_ATTEMPT"
+RUNNER_LABEL="agi-libkrun-$SHA-r$RUN_ID-a$RUN_ATTEMPT"
+if command -v sha256sum >/dev/null; then
+  RUNNER_NAME_DIGEST=$(printf \
+    'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+    ArmDeveloperEcosystem/ecosystem-dashboard-for-arm "$SHA" "$RUN_ID" \
+    "$RUN_ATTEMPT" | sha256sum)
+else
+  RUNNER_NAME_DIGEST=$(printf \
+    'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+    ArmDeveloperEcosystem/ecosystem-dashboard-for-arm "$SHA" "$RUN_ID" \
+    "$RUN_ATTEMPT" | shasum -a 256)
+fi
+RUNNER_NAME_DIGEST=${RUNNER_NAME_DIGEST%%[[:space:]]*}
+RUNNER_NAME=agi-libkrun-v1-${RUNNER_NAME_DIGEST:0:48}
+RUNNER=$RUNNER_LABEL
+[[ "$RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ ]]
+[[ "${#RUNNER_NAME}" -le 64 ]]
+MAX_RUN_ID=99999999999999999999
+MAX_RUN_ATTEMPT=999999
+MAX_RUNNER_LABEL="agi-libkrun-$SHA-r$MAX_RUN_ID-a$MAX_RUN_ATTEMPT"
+[[ "${#MAX_RUNNER_LABEL}" -gt 64 ]]
+if command -v sha256sum >/dev/null; then
+  MAX_RUNNER_NAME_DIGEST=$(printf \
+    'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+    ArmDeveloperEcosystem/ecosystem-dashboard-for-arm "$SHA" "$MAX_RUN_ID" \
+    "$MAX_RUN_ATTEMPT" | sha256sum)
+else
+  MAX_RUNNER_NAME_DIGEST=$(printf \
+    'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+    ArmDeveloperEcosystem/ecosystem-dashboard-for-arm "$SHA" "$MAX_RUN_ID" \
+    "$MAX_RUN_ATTEMPT" | shasum -a 256)
+fi
+MAX_RUNNER_NAME_DIGEST=${MAX_RUNNER_NAME_DIGEST%%[[:space:]]*}
+MAX_RUNNER_NAME=agi-libkrun-v1-${MAX_RUNNER_NAME_DIGEST:0:48}
+[[ "$MAX_RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ ]]
+[[ "${#MAX_RUNNER_NAME}" -eq 63 ]]
 
 for script in \
   "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER" "$TOKEN_LEASE"; do
@@ -37,6 +72,14 @@ grep -Fq 'ORGANIZATION_URL=https://github.com/ArmDeveloperEcosystem' "$PREPARE"
 grep -Fq 'RUNNER_GROUP_NAME=ecosystem-dashboard-agi' "$PREPARE"
 grep -Fq -- '--runnergroup "$RUNNER_GROUP_NAME"' "$PREPARE"
 grep -Fq -- '--url "$ORGANIZATION_URL"' "$PREPARE"
+grep -Fq -- '--name "$EPHEMERAL_NAME"' "$PREPARE"
+grep -Fq -- '--labels "$EPHEMERAL_LABEL"' "$PREPARE"
+if grep -Fq -- '--name "$EPHEMERAL_LABEL"' "$PREPARE"; then
+  echo "The full routing label must not be reused as GitHub's bounded runner name." >&2
+  exit 1
+fi
+grep -Fq 'systemctl reset-failed "$SERVICE" "$CLEANUP_SERVICE"' "$PREPARE"
+grep -Fq 'rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"' "$PREPARE"
 grep -Fq 'EXPECTED_RUNNER_GROUP_ID=${10:-}' "$PREPARE"
 grep -Fq 'payload.get("agentId")' "$PREPARE" "$ADMISSION" "$CLEANUP"
 grep -Fq 'install -m 0755 -o root -g root \' "$PREPARE"
@@ -159,6 +202,10 @@ grep -Fq 'runner_registration_state=$RUNNER_REGISTRATION_STATE' "$FINALIZER"
 grep -Fq 'if [[ "$RUNNER_REGISTRATION_STATE" == present_in_protected_group ]]; then' "$FINALIZER"
 grep -Fq 'remote_runner_cleanup=already_absent' "$FINALIZER"
 grep -Fq 'remote_runner_absence=verified' "$FINALIZER"
+if grep -Fq 'or .name ==' "$FINALIZER"; then
+  echo "Finalization must locate and delete the runner only by registration ID." >&2
+  exit 1
+fi
 grep -Fq 'EXPECTED_HOST_ADDRESS=10.118.46.33' "$FINALIZER"
 grep -Fq '"$AGI_REMOTE_USER" == root' "$FINALIZER"
 if grep -Fq 'ranman01@10.118.46.33' "$FINALIZER"; then
@@ -355,29 +402,29 @@ awk '
   capture && $0 == "# END_EPHEMERAL_REGISTRATION_CLASSIFIER" { exit }
   capture { print }
 ' "$FINALIZER" > "$CLASSIFIER_FIXTURE/classifier.sh"
-present_row=$'2468\t'"$RUNNER"$'\toffline\tfalse'
-test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
-  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$present_row")" \
+present_row=$'2468\t'"$RUNNER_NAME"$'\toffline\tfalse\tself-hosted,linux,arm64,'"$RUNNER_LABEL"
+test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$4" "$4"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER_NAME" "$RUNNER_LABEL" "$present_row")" \
   = present_in_protected_group
-test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "" ""' \
-  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER")" \
+test "$(bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "" ""' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER_NAME" "$RUNNER_LABEL")" \
   = automatically_removed
-if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "" "$3"' \
-  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$present_row" \
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "" "$4"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER_NAME" "$RUNNER_LABEL" "$present_row" \
   >/dev/null 2>&1; then
   echo "A registration outside the protected group must fail closed." >&2
   exit 1
 fi
-mismatched_row=$'2468\tagi-libkrun-wrong-name\toffline\tfalse'
-if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
-  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$mismatched_row" \
+mismatched_row=$'2468\tagi-libkrun-v1-000000000000000000000000000000000000000000000000\toffline\tfalse\tself-hosted,linux,arm64,'"$RUNNER_LABEL"
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$4" "$4"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER_NAME" "$RUNNER_LABEL" "$mismatched_row" \
   >/dev/null 2>&1; then
   echo "A mismatched registration identity must fail closed." >&2
   exit 1
 fi
 duplicate_rows="$present_row"$'\n'"$present_row"
-if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$3"' \
-  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER" "$duplicate_rows" \
+if bash -c 'source "$1"; classify_ephemeral_registration 2468 "$2" "$3" "$4" "$4"' \
+  _ "$CLASSIFIER_FIXTURE/classifier.sh" "$RUNNER_NAME" "$RUNNER_LABEL" "$duplicate_rows" \
   >/dev/null 2>&1; then
   echo "Duplicate runner registrations must fail closed." >&2
   exit 1

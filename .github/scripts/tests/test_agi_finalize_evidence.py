@@ -39,7 +39,8 @@ RUNNER_REGISTRATION_ID = "987654321"
 RUNNER_GROUP_ID = "4321"
 RUN_ID = "48668779268"
 RUN_ATTEMPT = "2"
-RUNNER = f"agi-libkrun-{SHA}-r{RUN_ID}-a{RUN_ATTEMPT}"
+RUNNER_NAME = "agi-libkrun-v1-6b35ede8ce37c5f4ef5991e0a35d29b7c477b29abe594102"
+RUNNER_LABEL = f"agi-libkrun-{SHA}-r{RUN_ID}-a{RUN_ATTEMPT}"
 UBUNTU_STARTED = "2026-12-11T08:00:00Z"
 UBUNTU_COMPLETED = "2026-12-11T08:05:00Z"
 AGI_STARTED = "2026-12-11T08:00:30Z"
@@ -115,7 +116,11 @@ def host_facts() -> dict[str, object]:
                 "architecture": "aarch64",
             },
             "cpu": {"architecture": "aarch64", "model_name": "Neoverse-V3AE"},
-            "runner": {"name": RUNNER, "label": RUNNER, "ephemeral": True},
+            "runner": {
+                "name": RUNNER_NAME,
+                "label": RUNNER_LABEL,
+                "ephemeral": True,
+            },
             "started_at": AGI_STARTED,
             "completed_at": AGI_COMPLETED,
             "infrastructure_status": "passed",
@@ -138,7 +143,8 @@ def bundle() -> dict[str, object]:
             "reviewed_commit_sha": SHA,
             "cohort_id": "canary-001",
             "runner_group": "ecosystem-dashboard-agi",
-            "runner_label": RUNNER,
+            "runner_name": RUNNER_NAME,
+            "runner_label": RUNNER_LABEL,
             "expected_os_delta_reason": finalizer.APPROVED_OS_DELTA_REASON,
             "ubuntu_job_name": "ubuntu-libkrun",
             "agi_job_name": "agi-libkrun",
@@ -198,8 +204,8 @@ def cleanup_attestation() -> dict[str, object]:
         "run_id": RUN_ID,
         "runner_group_id": RUNNER_GROUP_ID,
         "runner_group_name": "ecosystem-dashboard-agi",
-        "runner_label": RUNNER,
-        "runner_name": RUNNER,
+        "runner_label": RUNNER_LABEL,
+        "runner_name": RUNNER_NAME,
         "runner_registration_id": RUNNER_REGISTRATION_ID,
         "schema": "arm-dashboard-agi-cleanup-attestation",
         "source_cleanup_certificate_anchor": SOURCE_CLEANUP_ANCHOR,
@@ -330,6 +336,10 @@ class AgiFinalizeEvidenceTests(unittest.TestCase):
                 cleanup_digest, evidence["attestation"]["cleanup"]["certificate_digest"]
             )
             self.assertFalse(evidence["attestation"]["publishable"])
+            self.assertEqual(
+                {"name": RUNNER_NAME, "label": RUNNER_LABEL, "ephemeral": True},
+                evidence["attestation"]["runner"],
+            )
             comparison = json.loads(
                 (first.output / "agi-comparison.json").read_text(encoding="ascii")
             )
@@ -346,6 +356,8 @@ class AgiFinalizeEvidenceTests(unittest.TestCase):
                 )
             )
             self.assertFalse(manifest["publishable"])
+            self.assertEqual(RUNNER_NAME, manifest["runner_name"])
+            self.assertEqual(RUNNER_LABEL, manifest["runner_label"])
             self.assertEqual(
                 RUNNER_REGISTRATION_ID, manifest["runner_registration_id"]
             )
@@ -663,6 +675,7 @@ class AgiFinalizeEvidenceTests(unittest.TestCase):
     def test_bundle_and_cleanup_schemas_are_closed(self) -> None:
         for target, mutation in (
             ("bundle", lambda value: value.__setitem__("extra", True)),
+            ("bundle", lambda value: value["plan"].pop("runner_name")),
             ("bundle", lambda value: value["plan"].pop("plan_sha256")),
             ("cleanup", lambda value: value.__setitem__("extra", True)),
             ("cleanup", lambda value: value["evidence"].pop("accounts_absent")),
@@ -685,13 +698,27 @@ class AgiFinalizeEvidenceTests(unittest.TestCase):
                 ):
                     fixture.finalize()
 
+    def test_workflow_bundle_requires_the_exact_derived_runner_name(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            fixture = self.fixture(directory)
+            payload = bundle()
+            payload["plan"]["runner_name"] = "agi-libkrun-v1-" + "a" * 48
+            fixture.write_bundle(payload)
+            with self.assertRaisesRegex(
+                finalizer.FinalizationError, "bundle runner name"
+            ):
+                fixture.finalize()
+
     def test_replay_mismatched_run_and_swapped_jobs_fail_closed(self) -> None:
         mutations = (
             ("run_id", "1"),
             ("run_attempt", "9"),
             ("job_name", "agi-libkrun"),
-            ("runner_name", f"agi-libkrun-{'a' * 40}"),
-            ("runner_label", f"agi-libkrun-{'a' * 40}"),
+            ("runner_name", "agi-libkrun-v1-" + "a" * 48),
+            (
+                "runner_label",
+                f"agi-libkrun-{'a' * 40}-r{RUN_ID}-a{RUN_ATTEMPT}",
+            ),
             ("repository_sha", "a" * 40),
             ("repository", "ArmDeveloperEcosystem/other"),
             ("git_ref", "refs/heads/agi/runner-pilot"),

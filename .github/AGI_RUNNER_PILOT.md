@@ -43,9 +43,11 @@ package code must run on a one-job registration, never under its account.
 ## Execution Boundary
 
 The libkrun lane uses a one-job organization runner in the protected
-`ecosystem-dashboard-agi` runner group. Its unique label binds the full reviewed
-`main` commit SHA, GitHub run ID, and run attempt:
-`agi-libkrun-<40-character-sha>-r<run-id>-a<attempt>`. A root-owned pre-job hook
+`ecosystem-dashboard-agi` runner group. Its unique routing label binds the full
+reviewed `main` commit SHA, GitHub run ID, and run attempt:
+`agi-libkrun-<40-character-sha>-r<run-id>-a<attempt>`. Its GitHub runner name is
+the separate 63-character `agi-libkrun-v1-<48-hex>` identity deterministically
+derived from the repository, commit, run, and attempt. A root-owned pre-job hook
 rejects an unexpected
 repository, ref, event, workflow, job, actor, triggering actor, commit, run,
 attempt, architecture, runner label, plan, manifest, workflow digest, or test
@@ -53,7 +55,8 @@ scope before package steps begin.
 
 Preparation also captures GitHub's numeric runner registration ID. Admission,
 cleanup, remote deletion, attestation, and offline finalization must all match
-that exact ID; the runner name alone is never accepted as identity proof. The
+that exact ID and independently verify the derived name and routing label; no
+name or label alone is accepted as identity proof. The
 operator also supplies the protected runner group's numeric ID, and preparation
 creates a canonical root-owned enrollment receipt that binds both IDs, the host
 identity, the run, the reviewed digests, and a fresh cleanup-certificate anchor.
@@ -125,11 +128,11 @@ incomplete, substituted, or mismatched cleanup evidence. It accepts exactly two
 post-job registration states:
 
 - The one-job registration is still present and offline in the protected
-  runner group. The finalizer verifies its exact registration ID, name, and
-  group before explicitly deleting it.
+  runner group. The finalizer verifies its exact registration ID, deterministic
+  name, routing label, and group before explicitly deleting it.
 - GitHub has already automatically removed the ephemeral registration. The
-  finalizer verifies that the registration ID and runner name are absent from
-  all organization runners and performs no deletion.
+  finalizer verifies that the immutable registration ID is absent from all
+  organization runners and performs no deletion.
 
 Any duplicate, mismatched, online, or wrong-group registration fails closed.
 

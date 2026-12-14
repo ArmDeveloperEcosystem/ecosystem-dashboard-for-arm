@@ -23,6 +23,7 @@ jobs:
     outputs:
       reviewed_commit_sha: ${{ steps.outputs.outputs.reviewed_commit_sha }}
       runner_group: ${{ steps.outputs.outputs.runner_group }}
+      runner_name: ${{ steps.outputs.outputs.runner_name }}
       runner_label: ${{ steps.outputs.outputs.runner_label }}
       ubuntu_workflow_sha256: ${{ steps.outputs.outputs.ubuntu_workflow_sha256 }}
       agi_workflow_sha256: ${{ steps.outputs.outputs.agi_workflow_sha256 }}
@@ -167,10 +168,33 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/agi-dispatch-venv/bin/python" - <<'PY'
+          import hashlib
           import json
           import os
           import re
           from pathlib import Path
+
+          def derive_runner_name(
+              repository: str, sha: str, run_id: str, run_attempt: str
+          ) -> str:
+              if repository != "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm":
+                  raise SystemExit("runner name repository binding is invalid")
+              if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+                  raise SystemExit("runner name SHA binding is invalid")
+              if re.fullmatch(r"[1-9][0-9]*", run_id) is None or \
+                      re.fullmatch(r"[1-9][0-9]*", run_attempt) is None:
+                  raise SystemExit("runner name run binding is invalid")
+              material = (
+                  b"arm-dashboard-agi-runner-name-v1\0"
+                  + repository.encode("ascii")
+                  + b"\0"
+                  + sha.encode("ascii")
+                  + b"\0"
+                  + run_id.encode("ascii")
+                  + b"\0"
+                  + run_attempt.encode("ascii")
+              )
+              return "agi-libkrun-v1-" + hashlib.sha256(material).hexdigest()[:48]
 
           path = Path(os.environ["PLAN_PATH"])
           text = path.read_text(encoding="ascii")
@@ -221,16 +245,23 @@ jobs:
               "timeout_minutes",
           }:
               raise SystemExit("dispatch plan lane schema changed after provenance")
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+          runner_name = derive_runner_name(
+              repository, plan["reviewed_commit_sha"], run_id, run_attempt
+          )
           values = {
               "reviewed_commit_sha": plan["reviewed_commit_sha"],
               "runner_group": "ecosystem-dashboard-agi",
+              "runner_name": runner_name,
               "runner_label": (
                   "agi-libkrun-"
                   + plan["reviewed_commit_sha"]
                   + "-r"
-                  + os.environ["GITHUB_RUN_ID"]
+                  + run_id
                   + "-a"
-                  + os.environ["GITHUB_RUN_ATTEMPT"]
+                  + run_attempt
               ),
               "ubuntu_workflow_sha256": dispatch["ubuntu_workflow"]["sha256"],
               "agi_workflow_sha256": dispatch["agi_workflow"]["sha256"],
@@ -243,6 +274,7 @@ jobs:
           patterns = {
               "reviewed_commit_sha": r"[0-9a-f]{40}",
               "runner_group": r"ecosystem-dashboard-agi",
+              "runner_name": r"agi-libkrun-v1-[0-9a-f]{48}",
               "runner_label": r"agi-libkrun-[0-9a-f]{40}-r[1-9][0-9]*-a[1-9][0-9]*",
               "ubuntu_workflow_sha256": r"[0-9a-f]{64}",
               "agi_workflow_sha256": r"[0-9a-f]{64}",
@@ -255,6 +287,8 @@ jobs:
           for key, value in values.items():
               if not isinstance(value, str) or re.fullmatch(patterns[key], value) is None:
                   raise SystemExit(f"invalid canonical output {key}")
+          if len(values["runner_name"]) > 64:
+              raise SystemExit("derived runner name exceeds GitHub's 64-character limit")
           output = Path(os.environ["GITHUB_OUTPUT"])
           with output.open("a", encoding="ascii", newline="\n") as stream:
               for key in sorted(values):
@@ -280,6 +314,7 @@ jobs:
           PLAN_DIGEST: ${{ steps.outputs.outputs.plan_digest }}
           REVIEWED_COMMIT_SHA: ${{ steps.outputs.outputs.reviewed_commit_sha }}
           RUNNER_GROUP: ${{ steps.outputs.outputs.runner_group }}
+          RUNNER_NAME: ${{ steps.outputs.outputs.runner_name }}
           RUNNER_LABEL: ${{ steps.outputs.outputs.runner_label }}
           TEST_SCOPE_SHA256: ${{ steps.outputs.outputs.test_scope_sha256 }}
           UBUNTU_WORKFLOW_SHA256: ${{ steps.outputs.outputs.ubuntu_workflow_sha256 }}
@@ -291,6 +326,7 @@ jobs:
             echo "- Cohort: \`$COHORT_ID\`"
             echo "- Reviewed commit: \`$REVIEWED_COMMIT_SHA\`"
             echo "- Required protected runner group: \`$RUNNER_GROUP\`"
+            echo "- Required one-job runner name: \`$RUNNER_NAME\`"
             echo "- Required one-job runner label: \`$RUNNER_LABEL\`"
             echo "- Ubuntu workflow digest: \`$UBUNTU_WORKFLOW_SHA256\`"
             echo "- AGI workflow digest: \`$AGI_WORKFLOW_SHA256\`"
@@ -364,6 +400,7 @@ jobs:
           AGI_PLAN_DIGEST: ${{ needs.agi-validation.outputs.plan_digest }}
           AGI_RUN_ID: ${{ needs.agi-validation.outputs.run_id }}
           AGI_RUN_ATTEMPT: ${{ needs.agi-validation.outputs.run_attempt }}
+          AGI_RUNNER_NAME: ${{ needs.agi-validation.outputs.runner_name }}
           AGI_RUNNER_LABEL: ${{ needs.agi-validation.outputs.runner_label }}
           AGI_EXPECTED_OS_DELTA_REASON: ${{ needs.agi-validation.outputs.expected_os_delta_reason }}
           PLANNED_AGI_WORKFLOW_DIGEST: ${{ needs.plan.outputs.agi_workflow_sha256 }}
@@ -372,6 +409,7 @@ jobs:
           PLANNED_PLAN_DIGEST: ${{ needs.plan.outputs.plan_digest }}
           PLANNED_REPOSITORY_SHA: ${{ needs.plan.outputs.reviewed_commit_sha }}
           PLANNED_RUNNER_GROUP: ${{ needs.plan.outputs.runner_group }}
+          PLANNED_RUNNER_NAME: ${{ needs.plan.outputs.runner_name }}
           PLANNED_RUNNER_LABEL: ${{ needs.plan.outputs.runner_label }}
           PLANNED_EXPECTED_OS_DELTA_REASON: ${{ needs.plan.outputs.expected_os_delta_reason }}
           PLANNED_TEST_SCOPE_DIGEST: ${{ needs.plan.outputs.test_scope_sha256 }}
@@ -402,6 +440,7 @@ jobs:
           test "$AGI_PLAN_DIGEST" = "$PLANNED_PLAN_DIGEST"
           test "$AGI_RUN_ID" = "$GITHUB_RUN_ID"
           test "$AGI_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          test "$AGI_RUNNER_NAME" = "$PLANNED_RUNNER_NAME"
           test "$AGI_RUNNER_LABEL" = "$PLANNED_RUNNER_LABEL"
           test "$AGI_EXPECTED_OS_DELTA_REASON" = \
             "$PLANNED_EXPECTED_OS_DELTA_REASON"
@@ -502,12 +541,14 @@ jobs:
                   facts["cpu"]["architecture"] != "aarch64" or \
                   not facts["cpu"]["model_name"]:
               raise SystemExit("AGI CPU facts are incomplete")
-          expected_runner = os.environ["PLANNED_RUNNER_LABEL"]
+          expected_runner_name = os.environ["PLANNED_RUNNER_NAME"]
+          expected_runner_label = os.environ["PLANNED_RUNNER_LABEL"]
           if facts["runner"] != {
-              "name": expected_runner,
-              "label": expected_runner,
+              "name": expected_runner_name,
+              "label": expected_runner_label,
               "ephemeral": True,
-          } or os.environ["AGI_RUNNER_LABEL"] != expected_runner:
+          } or os.environ["AGI_RUNNER_NAME"] != expected_runner_name or \
+                  os.environ["AGI_RUNNER_LABEL"] != expected_runner_label:
               raise SystemExit("AGI host facts use the wrong runner identity")
           if facts["started_at"] != os.environ["AGI_STARTED_AT"] or \
                   facts["completed_at"] != os.environ["AGI_COMPLETED_AT"]:
@@ -547,6 +588,7 @@ jobs:
                   "reviewed_commit_sha": os.environ["PLANNED_REPOSITORY_SHA"],
                   "cohort_id": os.environ["PLANNED_COHORT_ID"],
                   "runner_group": os.environ["PLANNED_RUNNER_GROUP"],
+                  "runner_name": os.environ["PLANNED_RUNNER_NAME"],
                   "runner_label": os.environ["PLANNED_RUNNER_LABEL"],
                   "expected_os_delta_reason": os.environ[
                       "PLANNED_EXPECTED_OS_DELTA_REASON"
@@ -593,6 +635,7 @@ jobs:
                       "reviewed_commit_sha",
                       "cohort_id",
                       "runner_group",
+                      "runner_name",
                       "runner_label",
                       "expected_os_delta_reason",
                       "ubuntu_job_name",

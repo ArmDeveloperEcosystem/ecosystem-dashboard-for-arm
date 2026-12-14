@@ -27,13 +27,14 @@ TEST_SCOPE_DIGEST = "2" * 64
 MANIFEST_DIGEST = "3" * 64
 CLEANUP_DIGEST = "4" * 64
 AGI_EVIDENCE_DIGEST = "ab" * 32
-RUNNER_IDENTITY = f"agi-libkrun-{SHA}"
 UBUNTU_RUN_ID = "48668779268"
 UBUNTU_RUN_ATTEMPT = "1"
 UBUNTU_JOB_NAME = "ubuntu-test-libkrun"
 AGI_RUN_ID = "48668779269"
 AGI_RUN_ATTEMPT = "2"
 AGI_JOB_NAME = "agi-test-libkrun"
+RUNNER_NAME = "agi-libkrun-v1-66af5c963a5271f3cff523aa785bc8bbc83e9c2d007eee7f"
+RUNNER_LABEL = f"agi-libkrun-{SHA}-r{AGI_RUN_ID}-a{AGI_RUN_ATTEMPT}"
 UBUNTU_TIMESTAMP = "2026-12-11T08:05:00Z"
 AGI_TIMESTAMP = "2026-12-11T08:06:00Z"
 EVIDENCE_NOT_BEFORE = "2026-12-11T08:00:00Z"
@@ -47,7 +48,8 @@ TRUSTED_EXPECTATIONS = {
     "expected_agi_workflow_digest": AGI_WORKFLOW_DIGEST,
     "expected_test_scope_digest": TEST_SCOPE_DIGEST,
     "expected_cohort_manifest_digest": MANIFEST_DIGEST,
-    "expected_runner_identity": RUNNER_IDENTITY,
+    "expected_runner_name": RUNNER_NAME,
+    "expected_runner_label": RUNNER_LABEL,
     "expected_ubuntu_run_id": UBUNTU_RUN_ID,
     "expected_ubuntu_run_attempt": UBUNTU_RUN_ATTEMPT,
     "expected_ubuntu_job_name": UBUNTU_JOB_NAME,
@@ -159,8 +161,8 @@ def agi_input(
             },
             "cpu": {"architecture": "aarch64", "model_name": "Neoverse-V3AE"},
             "runner": {
-                "name": RUNNER_IDENTITY,
-                "label": RUNNER_IDENTITY,
+                "name": RUNNER_NAME,
+                "label": RUNNER_LABEL,
                 "ephemeral": True,
             },
             "cohort": {"id": "canary-001", "manifest_digest": MANIFEST_DIGEST},
@@ -179,6 +181,25 @@ def agi_input(
             },
             "publishable": False,
         },
+    }
+
+
+def bind_agi_runner(payload: dict[str, object]) -> None:
+    result = payload["result"]
+    payload["attestation"]["runner"] = {
+        "name": comparator.derive_runner_name(
+            comparator.TRUSTED_REPOSITORY,
+            result["repository_sha"],
+            result["run_id"],
+            result["run_attempt"],
+        ),
+        "label": comparator.derive_runner_label(
+            comparator.TRUSTED_REPOSITORY,
+            result["repository_sha"],
+            result["run_id"],
+            result["run_attempt"],
+        ),
+        "ephemeral": True,
     }
 
 
@@ -204,8 +225,10 @@ def cli_arguments(ubuntu_path: Path, agi_path: Path, output_path: Path) -> list[
         TEST_SCOPE_DIGEST,
         "--expected-cohort-manifest-digest",
         MANIFEST_DIGEST,
-        "--expected-runner-identity",
-        RUNNER_IDENTITY,
+        "--expected-runner-name",
+        RUNNER_NAME,
+        "--expected-runner-label",
+        RUNNER_LABEL,
         "--expected-ubuntu-run-id",
         UBUNTU_RUN_ID,
         "--expected-ubuntu-run-attempt",
@@ -264,7 +287,8 @@ class AgiCompareResultsTests(unittest.TestCase):
                 "repository_sha": SHA,
                 "test_scope_digest": TEST_SCOPE_DIGEST,
                 "cohort_manifest_digest": MANIFEST_DIGEST,
-                "runner_identity": RUNNER_IDENTITY,
+                "runner_name": RUNNER_NAME,
+                "runner_label": RUNNER_LABEL,
                 "ubuntu": {
                     "run_id": UBUNTU_RUN_ID,
                     "run_attempt": UBUNTU_RUN_ATTEMPT,
@@ -286,6 +310,62 @@ class AgiCompareResultsTests(unittest.TestCase):
             },
             result["binding"],
         )
+        self.assertEqual(RUNNER_NAME, result["identity"]["agi"]["runner_name"])
+        self.assertEqual(RUNNER_LABEL, result["identity"]["agi"]["runner_label"])
+
+    def test_runner_name_and_label_have_independent_exact_derivations(self) -> None:
+        self.assertEqual(
+            RUNNER_NAME,
+            comparator.derive_runner_name(
+                comparator.TRUSTED_REPOSITORY,
+                SHA,
+                AGI_RUN_ID,
+                AGI_RUN_ATTEMPT,
+            ),
+        )
+        self.assertEqual(
+            RUNNER_LABEL,
+            comparator.derive_runner_label(
+                comparator.TRUSTED_REPOSITORY,
+                SHA,
+                AGI_RUN_ID,
+                AGI_RUN_ATTEMPT,
+            ),
+        )
+        self.assertNotEqual(RUNNER_NAME, RUNNER_LABEL)
+        self.assertEqual(63, len(RUNNER_NAME))
+        for field, values in {
+            "sha": ("a" * 40, AGI_RUN_ID, AGI_RUN_ATTEMPT),
+            "run_id": (SHA, "1", AGI_RUN_ATTEMPT),
+            "run_attempt": (SHA, AGI_RUN_ID, "1"),
+        }.items():
+            with self.subTest(field=field):
+                changed_sha, changed_run_id, changed_attempt = values
+                self.assertNotEqual(
+                    RUNNER_NAME,
+                    comparator.derive_runner_name(
+                        comparator.TRUSTED_REPOSITORY,
+                        changed_sha,
+                        changed_run_id,
+                        changed_attempt,
+                    ),
+                )
+                self.assertNotEqual(
+                    RUNNER_LABEL,
+                    comparator.derive_runner_label(
+                        comparator.TRUSTED_REPOSITORY,
+                        changed_sha,
+                        changed_run_id,
+                        changed_attempt,
+                    ),
+                )
+        with self.assertRaisesRegex(comparator.ComparisonError, "trusted boundary"):
+            comparator.derive_runner_name(
+                "ArmDeveloperEcosystem/other",
+                SHA,
+                AGI_RUN_ID,
+                AGI_RUN_ATTEMPT,
+            )
 
     def test_each_material_result_field_is_required_for_strict_parity(self) -> None:
         mutations = {
@@ -407,6 +487,7 @@ class AgiCompareResultsTests(unittest.TestCase):
         sidecar["attestation"]["repository_sha"] = "a" * 40
         sidecar["attestation"]["workflow_digest"] = "b" * 64
         sidecar["attestation"]["test_scope_digest"] = "c" * 64
+        bind_agi_runner(sidecar)
         with self.assertRaisesRegex(
             comparator.ComparisonError, "trusted expected value"
         ):
@@ -462,13 +543,17 @@ class AgiCompareResultsTests(unittest.TestCase):
                     compare(ubuntu_input(), sidecar)
 
     def test_wrong_exact_runner_fails_trusted_binding(self) -> None:
-        sidecar = agi_input()
-        sidecar["attestation"]["runner"]["name"] = "agi-libkrun-replayed"
-        sidecar["attestation"]["runner"]["label"] = "agi-libkrun-replayed"
-        with self.assertRaisesRegex(
-            comparator.ComparisonError, "runner identity"
-        ):
-            compare(ubuntu_input(), sidecar)
+        mutations = {
+            "name": "agi-libkrun-v1-" + "a" * 48,
+            "label": f"agi-libkrun-{'a' * 40}-r{AGI_RUN_ID}-a{AGI_RUN_ATTEMPT}",
+        }
+        for field, value in mutations.items():
+            sidecar = agi_input()
+            sidecar["attestation"]["runner"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(
+                comparator.ComparisonError, f"runner {field}"
+            ):
+                compare(ubuntu_input(), sidecar)
 
     def test_replayed_evidence_fails_against_current_trusted_expectations(self) -> None:
         ubuntu_result = package_result(run_id="40000000000")
@@ -482,8 +567,7 @@ class AgiCompareResultsTests(unittest.TestCase):
         sidecar["attestation"]["workflow_digest"] = "e" * 64
         sidecar["attestation"]["test_scope_digest"] = "f" * 64
         sidecar["attestation"]["cohort"]["manifest_digest"] = "a" * 64
-        sidecar["attestation"]["runner"]["name"] = "agi-libkrun-replayed"
-        sidecar["attestation"]["runner"]["label"] = "agi-libkrun-replayed"
+        bind_agi_runner(sidecar)
         with self.assertRaisesRegex(
             comparator.ComparisonError, "trusted expected value"
         ):
@@ -530,6 +614,8 @@ class AgiCompareResultsTests(unittest.TestCase):
         for lane, ubuntu, agi, field, value, message in cases:
             target = ubuntu if lane == "Ubuntu" else agi
             target["result"][field] = value
+            if lane == "AGI":
+                bind_agi_runner(agi)
             with self.subTest(lane=lane, field=field):
                 with self.assertRaisesRegex(
                     comparator.ComparisonError,
@@ -544,6 +630,7 @@ class AgiCompareResultsTests(unittest.TestCase):
         ubuntu["result"]["run_attempt"] = AGI_RUN_ATTEMPT
         agi["result"]["run_id"] = UBUNTU_RUN_ID
         agi["result"]["run_attempt"] = UBUNTU_RUN_ATTEMPT
+        bind_agi_runner(agi)
         with self.assertRaisesRegex(comparator.ComparisonError, "Ubuntu run ID"):
             compare(ubuntu, agi)
 
@@ -551,9 +638,16 @@ class AgiCompareResultsTests(unittest.TestCase):
         sidecar = agi_input()
         sidecar["result"]["run_id"] = UBUNTU_RUN_ID
         sidecar["result"]["run_attempt"] = UBUNTU_RUN_ATTEMPT
+        bind_agi_runner(sidecar)
         expectations = dict(TRUSTED_EXPECTATIONS)
         expectations["expected_agi_run_id"] = UBUNTU_RUN_ID
         expectations["expected_agi_run_attempt"] = UBUNTU_RUN_ATTEMPT
+        expectations["expected_runner_name"] = sidecar["attestation"]["runner"][
+            "name"
+        ]
+        expectations["expected_runner_label"] = sidecar["attestation"]["runner"][
+            "label"
+        ]
         result = comparator.compare_results(
             ubuntu_input(), sidecar, **expectations
         )
@@ -884,13 +978,13 @@ class AgiCompareResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(comparator.ComparisonError, "publishable must be false"):
             comparator.validate_agi_input(invalid)
 
-    def test_attestation_requires_exact_lane_host_and_runner_identity(self) -> None:
+    def test_attestation_requires_exact_lane_host_and_runner_contract(self) -> None:
         mutations = (
             ("execution_lane", "other-lane", "execution_lane"),
             ("os.version_id", "24.04", "Ubuntu 26.04"),
             ("kernel.architecture", "x86_64", "kernel architecture"),
             ("cpu.architecture", "x86_64", "CPU architecture"),
-            ("runner.label", "different-runner", "same exact identity"),
+            ("runner.label", "different-runner", "runner label"),
             ("runner.ephemeral", False, "explicitly ephemeral"),
             ("cleanup.status", "pending", "cleanup status"),
         )

@@ -29,6 +29,8 @@ ATTEMPT_RE = re.compile(r"[1-9][0-9]{0,5}")
 RUNNER_LABEL_RE = re.compile(
     r"agi-libkrun-[0-9a-f]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}"
 )
+RUNNER_NAME_DOMAIN = "arm-dashboard-agi-runner-name-v1"
+RUNNER_NAME_RE = re.compile(r"agi-libkrun-v1-[0-9a-f]{48}")
 ABSOLUTE_JSON_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]+\.json")
 NON_SUCCESS_CONCLUSIONS = {
     "action_required",
@@ -162,6 +164,30 @@ def _require_string(value: object, pattern: re.Pattern[str], label: str) -> str:
 
 def _require_digest(value: object, label: str) -> str:
     return _require_string(value, DIGEST_RE, label)
+
+
+def derive_runner_name(
+    repository: str, repository_sha: str, run_id: str, run_attempt: str
+) -> str:
+    if (
+        not isinstance(repository, str)
+        or not repository
+        or "\0" in repository
+    ):
+        raise OperatorContractError("repository is invalid for runner-name derivation")
+    sha = _require_string(repository_sha, SHA_RE, "repository SHA")
+    validated_run_id = _require_string(run_id, DECIMAL_RE, "run ID")
+    attempt = _require_string(run_attempt, ATTEMPT_RE, "run attempt")
+    try:
+        identity = "\0".join(
+            (RUNNER_NAME_DOMAIN, repository, sha, validated_run_id, attempt)
+        ).encode("ascii")
+    except UnicodeEncodeError as error:
+        raise OperatorContractError(
+            "repository is invalid for runner-name derivation"
+        ) from error
+    digest = hashlib.sha256(identity).hexdigest()
+    return f"agi-libkrun-v1-{digest[:48]}"
 
 
 def _write_new_json(path: Path, payload: dict[str, Any]) -> None:
@@ -315,6 +341,7 @@ PLAN_RECEIPT_KEYS = {
     "runner_group_id",
     "runner_group_name",
     "runner_label",
+    "runner_name",
     "schema",
     "test_scope_sha256",
     "ubuntu_workflow_sha256",
@@ -336,8 +363,18 @@ def _validate_plan_receipt(payload: dict[str, Any]) -> dict[str, Any]:
     run_id = _require_string(payload["run_id"], DECIMAL_RE, "run ID")
     attempt = _require_string(payload["run_attempt"], ATTEMPT_RE, "run attempt")
     _require_string(payload["runner_group_id"], DECIMAL_RE, "runner group ID")
-    if payload["runner_label"] != f"agi-libkrun-{sha}-r{run_id}-a{attempt}":
+    expected_label = f"agi-libkrun-{sha}-r{run_id}-a{attempt}"
+    expected_name = derive_runner_name(payload["repository"], sha, run_id, attempt)
+    if (
+        _require_string(payload["runner_label"], RUNNER_LABEL_RE, "runner label")
+        != expected_label
+    ):
         raise OperatorContractError("operator plan receipt runner label is invalid")
+    if (
+        _require_string(payload["runner_name"], RUNNER_NAME_RE, "runner name")
+        != expected_name
+    ):
+        raise OperatorContractError("operator plan receipt runner name is invalid")
     for key in (
         "agi_workflow_sha256",
         "manifest_digest",
@@ -380,6 +417,7 @@ def create_plan_receipt(arguments: argparse.Namespace) -> None:
         "runner_group_id": group_id,
         "runner_group_name": RUNNER_GROUP,
         "runner_label": f"agi-libkrun-{sha}-r{run_id}-a{attempt}",
+        "runner_name": derive_runner_name(REPOSITORY, sha, run_id, attempt),
         "schema": "arm-dashboard-agi-operator-plan",
         "test_scope_sha256": dispatch["test_scope_sha256"],
         "ubuntu_workflow_sha256": dispatch["ubuntu_workflow"]["sha256"],
@@ -436,10 +474,10 @@ def _validate_preparation_receipt(payload: dict[str, Any]) -> dict[str, Any]:
         or payload["status"] != "ready"
         or payload["runner_group_name"] != RUNNER_GROUP
         or payload["publishable"] is not False
-        or payload["runner_name"] != payload["runner_label"]
     ):
         raise OperatorContractError("preparation receipt policy is unsupported")
     label = _require_string(payload["runner_label"], RUNNER_LABEL_RE, "runner label")
+    _require_string(payload["runner_name"], RUNNER_NAME_RE, "runner name")
     registration_id = _require_string(
         payload["runner_registration_id"], DECIMAL_RE, "registration ID"
     )
@@ -480,7 +518,7 @@ def create_preparation_receipt(arguments: argparse.Namespace) -> None:
     values = _extract_lines(arguments.log, keys, "preparation log")
     if (
         values["ephemeral_runner_status"] != "ready"
-        or values["runner_name"] != plan["runner_label"]
+        or values["runner_name"] != plan["runner_name"]
         or values["runner_label"] != plan["runner_label"]
         or values["runner_group_name"] != RUNNER_GROUP
         or values["runner_group_id"] != plan["runner_group_id"]
@@ -511,7 +549,7 @@ def create_preparation_receipt(arguments: argparse.Namespace) -> None:
         "runner_group_id": plan["runner_group_id"],
         "runner_group_name": RUNNER_GROUP,
         "runner_label": plan["runner_label"],
-        "runner_name": plan["runner_label"],
+        "runner_name": plan["runner_name"],
         "runner_registration_id": registration_id,
         "schema": "arm-dashboard-agi-operator-preparation",
         "source_cleanup_certificate_anchor": values[
@@ -535,6 +573,7 @@ FINALIZATION_RECEIPT_KEYS = {
     "publishable",
     "runner_group_id",
     "runner_group_name",
+    "runner_label",
     "runner_name",
     "runner_registration_id",
     "schema",
@@ -549,7 +588,8 @@ CLEANUP_ONLY_RECEIPT_KEYS = (
 
 
 def _validate_lifecycle_receipt_fields(payload: dict[str, Any]) -> None:
-    _require_string(payload["runner_name"], RUNNER_LABEL_RE, "runner name")
+    _require_string(payload["runner_name"], RUNNER_NAME_RE, "runner name")
+    _require_string(payload["runner_label"], RUNNER_LABEL_RE, "runner label")
     _require_string(payload["runner_registration_id"], DECIMAL_RE, "registration ID")
     _require_string(payload["runner_group_id"], DECIMAL_RE, "runner group ID")
     for key in (
@@ -613,7 +653,13 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
     )
     preparation = _validate_preparation_receipt(preparation_payload)
     expected_plan_receipt_sha = hashlib.sha256(plan_raw).hexdigest()
-    if preparation["plan_receipt_sha256"] != expected_plan_receipt_sha:
+    if (
+        preparation["plan_receipt_sha256"] != expected_plan_receipt_sha
+        or preparation["runner_name"] != plan["runner_name"]
+        or preparation["runner_label"] != plan["runner_label"]
+        or preparation["runner_group_id"] != plan["runner_group_id"]
+        or preparation["runner_group_name"] != plan["runner_group_name"]
+    ):
         raise OperatorContractError("preparation receipt is bound to another plan")
     values = _extract_lines(
         arguments.log,
@@ -629,6 +675,7 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
             "runner_group_id",
             "runner_group_identity",
             "runner_group_name",
+            "runner_label",
             "runner_name",
             "runner_registration_id",
             "source_cleanup_certificate_anchor",
@@ -649,7 +696,8 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
         "host_identity_digest": preparation["host_identity_digest"],
         "runner_group_id": plan["runner_group_id"],
         "runner_group_name": RUNNER_GROUP,
-        "runner_name": plan["runner_label"],
+        "runner_label": plan["runner_label"],
+        "runner_name": plan["runner_name"],
         "runner_registration_id": preparation["runner_registration_id"],
         "source_cleanup_certificate_anchor": preparation[
             "source_cleanup_certificate_anchor"
@@ -683,7 +731,8 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
         "publishable": False,
         "runner_group_id": plan["runner_group_id"],
         "runner_group_name": RUNNER_GROUP,
-        "runner_name": plan["runner_label"],
+        "runner_label": plan["runner_label"],
+        "runner_name": plan["runner_name"],
         "runner_registration_id": preparation["runner_registration_id"],
         "source_cleanup_certificate_anchor": preparation[
             "source_cleanup_certificate_anchor"

@@ -101,6 +101,18 @@ if [[ ! "$EPHEMERAL_LABEL" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9]
   echo "The ephemeral runner identity must bind the reviewed SHA, GitHub run ID and run attempt." >&2
   exit 1
 fi
+RUNNER_NAME_DIGEST=$(printf \
+  'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+  "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" "$EXPECTED_RUN_ID" \
+  "$EXPECTED_RUN_ATTEMPT" | sha256sum)
+RUNNER_NAME_DIGEST=${RUNNER_NAME_DIGEST%%[[:space:]]*}
+EPHEMERAL_NAME="agi-libkrun-v1-${RUNNER_NAME_DIGEST:0:48}"
+if [[ ! "$RUNNER_NAME_DIGEST" =~ ^[a-f0-9]{64}$ \
+  || ! "$EPHEMERAL_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ \
+  || "${#EPHEMERAL_NAME}" -gt 64 ]]; then
+  echo "Unable to derive the bounded one-job runner name." >&2
+  exit 1
+fi
 for digest in \
   "$EXPECTED_PLAN_DIGEST" "$EXPECTED_MANIFEST_DIGEST" \
   "$EXPECTED_WORKFLOW_DIGEST" "$EXPECTED_TEST_SCOPE_DIGEST"; do
@@ -249,27 +261,43 @@ if [[ "$shared_listener_count" -ne 1 ]]; then
 fi
 
 early_rollback() {
-  local rc=$?
-  if [[ $# -eq 1 ]]; then
-    rc=$1
-  fi
+  local rc=${1:-1}
   trap - ERR HUP INT TERM
+  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+  systemctl stop "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
   systemctl disable "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
   rm -f \
+    "/etc/systemd/system/$SERVICE" \
     "/etc/systemd/system/$CLEANUP_SERVICE" \
     "$CLEANUP_HELPER" \
     "$ATTESTER" \
     "$ADMISSION_HOOK" \
     "$ADMISSION_CONFIG" \
     "$COMMAND_GUARD" \
+    "$JOB_SANDBOX" \
     "$SHARED_DROPIN"
   rmdir "$SHARED_DROPIN_DIR" >/dev/null 2>&1 || true
+  rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"
+  if id "$JOB_USER" >/dev/null 2>&1; then
+    pkill -KILL -u "$JOB_USER" >/dev/null 2>&1 || true
+    userdel "$JOB_USER" >/dev/null 2>&1 || true
+  fi
+  if id "$RUNNER_USER" >/dev/null 2>&1; then
+    pkill -KILL -u "$RUNNER_USER" >/dev/null 2>&1 || true
+    userdel "$RUNNER_USER" >/dev/null 2>&1 || true
+  fi
+  groupdel "$WORK_GROUP" >/dev/null 2>&1 || true
+  groupdel "$JOB_GROUP" >/dev/null 2>&1 || true
+  groupdel "$RUNNER_GROUP" >/dev/null 2>&1 || true
   rm -rf --one-file-system "$STATE_DIR"
   rmdir "$EVIDENCE_ROOT" >/dev/null 2>&1 || true
   systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reset-failed "$SERVICE" "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
+  systemctl enable "$SHARED_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$SHARED_SERVICE" >/dev/null 2>&1 || true
   exit "$rc"
 }
-trap early_rollback ERR
+trap 'early_rollback $?' ERR
 trap 'early_rollback 129' HUP
 trap 'early_rollback 130' INT
 trap 'early_rollback 143' TERM
@@ -317,6 +345,9 @@ on_error() {
   trap - ERR HUP INT TERM
   flock -u 9 >/dev/null 2>&1 || true
   exec 9>&-
+  if [[ ! -f "$INSTALL_DIR/.runner" || -L "$INSTALL_DIR/.runner" ]]; then
+    early_rollback "$rc"
+  fi
   systemctl start "$CLEANUP_SERVICE" || true
   exit "$rc"
 }
@@ -433,7 +464,7 @@ fi
       --no-default-labels \
       --url "$ORGANIZATION_URL" \
       --runnergroup "$RUNNER_GROUP_NAME" \
-      --name "$EPHEMERAL_LABEL" \
+      --name "$EPHEMERAL_NAME" \
       --labels "$EPHEMERAL_LABEL" \
       --work _work
 unset REGISTRATION_TOKEN
@@ -447,7 +478,7 @@ chmod 0600 \
 chmod 0711 "$INSTALL_DIR"
 chmod 0750 "$INSTALL_DIR/_work"
 RUNNER_REGISTRATION_ID=$(/usr/bin/python3 - \
-  "$INSTALL_DIR/.runner" "$EPHEMERAL_LABEL" "$ORGANIZATION_URL" <<'PY'
+  "$INSTALL_DIR/.runner" "$EPHEMERAL_NAME" "$ORGANIZATION_URL" <<'PY'
 import json
 import os
 import stat
@@ -534,7 +565,8 @@ ENROLLED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 /usr/bin/python3 - \
   "$ENROLLMENT_RECEIPT" "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" \
   "$EXPECTED_WORKFLOW_REF" "$EXPECTED_REF" "$EXPECTED_EVENT" "$EXPECTED_JOB" \
-  "$EPHEMERAL_LABEL" "$RUNNER_REGISTRATION_ID" "$RUNNER_GROUP_NAME" \
+  "$EPHEMERAL_NAME" "$EPHEMERAL_LABEL" "$RUNNER_REGISTRATION_ID" \
+  "$RUNNER_GROUP_NAME" \
   "$EXPECTED_RUNNER_GROUP_ID" "$EXPECTED_RUN_ID" "$EXPECTED_RUN_ATTEMPT" \
   "$EXPECTED_PLAN_DIGEST" "$EXPECTED_MANIFEST_DIGEST" "$EXPECTED_WORKFLOW_DIGEST" \
   "$EXPECTED_TEST_SCOPE_DIGEST" "$HOST_IDENTITY_DIGEST" "$SOURCE_CERTIFICATE_ANCHOR" \
@@ -554,6 +586,7 @@ import sys
     event_name,
     job_name,
     runner_name,
+    runner_label,
     registration_id,
     runner_group_name,
     runner_group_id,
@@ -585,7 +618,7 @@ payload = {
     "run_id": run_id,
     "runner_group_id": runner_group_id,
     "runner_group_name": runner_group_name,
-    "runner_label": runner_name,
+    "runner_label": runner_label,
     "runner_name": runner_name,
     "runner_registration_id": registration_id,
     "schema": "arm-dashboard-agi-enrollment",
@@ -654,7 +687,7 @@ publish_admission_config() {
       printf 'git_ref=%s\n' "$EXPECTED_REF"
       printf 'event_name=%s\n' "$EXPECTED_EVENT"
       printf 'job_name=%s\n' "$EXPECTED_JOB"
-      printf 'runner_name=%s\n' "$EPHEMERAL_LABEL"
+      printf 'runner_name=%s\n' "$EPHEMERAL_NAME"
       printf 'runner_label=%s\n' "$EPHEMERAL_LABEL"
       printf 'runner_registration_id=%s\n' "$RUNNER_REGISTRATION_ID"
       printf 'runner_group_name=%s\n' "$RUNNER_GROUP_NAME"
@@ -768,7 +801,7 @@ fi
 systemctl --no-pager --full status "$SERVICE"
 trap - ERR HUP INT TERM
 echo "ephemeral_runner_status=ready"
-echo "runner_name=$EPHEMERAL_LABEL"
+echo "runner_name=$EPHEMERAL_NAME"
 echo "runner_label=$EPHEMERAL_LABEL"
 echo "runner_registration_id=$RUNNER_REGISTRATION_ID"
 echo "runner_group_name=$RUNNER_GROUP_NAME"

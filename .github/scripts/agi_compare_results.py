@@ -9,6 +9,7 @@ ambiguous, duplicated, or extended JSON is rejected rather than normalized.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ COMPARISON_SCHEMA = "arm-dashboard-agi-comparison"
 COMPARISON_BINDING_SCHEMA = "arm-dashboard-agi-comparison-binding"
 SCHEMA_VERSION = 1
 CONTRACT_VERSION = "2.0"
+TRUSTED_REPOSITORY = "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"
 MAX_INPUT_BYTES = 1_048_576
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 20_000
@@ -104,6 +106,11 @@ _SLUG_RE = re.compile(
     r"\A[A-Za-z0-9](?:[A-Za-z0-9_-]{0,98}[A-Za-z0-9])?\Z", re.ASCII
 )
 _IDENTITY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z", re.ASCII)
+_RUNNER_NAME_RE = re.compile(r"\Aagi-libkrun-v1-[0-9a-f]{48}\Z", re.ASCII)
+_RUNNER_LABEL_RE = re.compile(
+    r"\Aagi-libkrun-([0-9a-f]{40})-r([1-9][0-9]{0,19})-a([1-9][0-9]{0,5})\Z",
+    re.ASCII,
+)
 _SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _DECIMAL_RE = re.compile(r"\A[1-9][0-9]*\Z", re.ASCII)
@@ -231,6 +238,77 @@ def _canonical_decimal(value: object, label: str) -> str:
     if _DECIMAL_RE.fullmatch(text) is None:
         raise ComparisonError(f"{label} must be a canonical positive decimal string")
     return text
+
+
+def _runner_contract_components(
+    repository: object,
+    repository_sha: object,
+    run_id: object,
+    run_attempt: object,
+) -> tuple[str, str, str, str]:
+    trusted_repository = _text(repository, "runner repository", maximum=200)
+    if trusted_repository != TRUSTED_REPOSITORY:
+        raise ComparisonError("runner repository is outside the trusted boundary")
+    return (
+        trusted_repository,
+        _digest(repository_sha, "runner repository SHA", sha1=True),
+        _canonical_decimal(run_id, "runner run ID"),
+        _canonical_decimal(run_attempt, "runner run attempt"),
+    )
+
+
+def derive_runner_name(
+    repository: object,
+    repository_sha: object,
+    run_id: object,
+    run_attempt: object,
+) -> str:
+    """Derive the bounded GitHub runner display name for one trusted run."""
+
+    trusted_repository, trusted_sha, trusted_run_id, trusted_attempt = (
+        _runner_contract_components(
+            repository,
+            repository_sha,
+            run_id,
+            run_attempt,
+        )
+    )
+    digest = hashlib.sha256(
+        b"arm-dashboard-agi-runner-name-v1\0"
+        + trusted_repository.encode("ascii")
+        + b"\0"
+        + trusted_sha.encode("ascii")
+        + b"\0"
+        + trusted_run_id.encode("ascii")
+        + b"\0"
+        + trusted_attempt.encode("ascii")
+    ).hexdigest()
+    runner_name = f"agi-libkrun-v1-{digest[:48]}"
+    if _RUNNER_NAME_RE.fullmatch(runner_name) is None or len(runner_name) > 64:
+        raise AssertionError("derived runner name violates the internal contract")
+    return runner_name
+
+
+def derive_runner_label(
+    repository: object,
+    repository_sha: object,
+    run_id: object,
+    run_attempt: object,
+) -> str:
+    """Derive the full routing label for one trusted run."""
+
+    _, trusted_sha, trusted_run_id, trusted_attempt = _runner_contract_components(
+        repository,
+        repository_sha,
+        run_id,
+        run_attempt,
+    )
+    runner_label = (
+        f"agi-libkrun-{trusted_sha}-r{trusted_run_id}-a{trusted_attempt}"
+    )
+    if _RUNNER_LABEL_RE.fullmatch(runner_label) is None:
+        raise AssertionError("derived runner label violates the internal contract")
+    return runner_label
 
 
 def _digest(value: object, label: str, *, sha1: bool = False) -> str:
@@ -673,12 +751,26 @@ def _validate_attestation(payload: object, result: Mapping[str, Any]) -> dict[st
     _exact_keys(runner, _RUNNER_KEYS, "AGI attestation.runner")
     runner_name = _text(runner["name"], "AGI attestation.runner.name", maximum=200)
     runner_label = _text(runner["label"], "AGI attestation.runner.label", maximum=200)
-    if (
-        _IDENTITY_RE.fullmatch(runner_name) is None
-        or _IDENTITY_RE.fullmatch(runner_label) is None
-        or runner_name != runner_label
-    ):
-        raise ComparisonError("AGI runner name and label must be the same exact identity")
+    expected_runner_name = derive_runner_name(
+        TRUSTED_REPOSITORY,
+        result["repository_sha"],
+        result["run_id"],
+        result["run_attempt"],
+    )
+    expected_runner_label = derive_runner_label(
+        TRUSTED_REPOSITORY,
+        result["repository_sha"],
+        result["run_id"],
+        result["run_attempt"],
+    )
+    if runner_name != expected_runner_name:
+        raise ComparisonError(
+            "AGI runner name does not match the trusted repository, SHA, run and attempt"
+        )
+    if runner_label != expected_runner_label:
+        raise ComparisonError(
+            "AGI runner label does not match the trusted repository, SHA, run and attempt"
+        )
     if runner["ephemeral"] is not True:
         raise ComparisonError("AGI runner must be explicitly ephemeral")
 
@@ -830,7 +922,8 @@ def _trusted_expectations(
     agi_workflow_digest: object,
     test_scope_digest: object,
     cohort_manifest_digest: object,
-    runner_identity: object,
+    runner_name: object,
+    runner_label: object,
     ubuntu_run_id: object,
     ubuntu_run_attempt: object,
     ubuntu_job_name: object,
@@ -843,9 +936,6 @@ def _trusted_expectations(
     agi_evidence_digest: object,
     approved_os_delta_reasons: object,
 ) -> dict[str, Any]:
-    runner = _text(runner_identity, "expected runner identity", maximum=200)
-    if _IDENTITY_RE.fullmatch(runner) is None:
-        raise ComparisonError("expected runner identity is not canonical")
     _, not_before = _utc_timestamp(evidence_not_before, "evidence not-before")
     _, not_after = _utc_timestamp(evidence_not_after, "evidence not-after")
     if not_before > not_after:
@@ -860,6 +950,33 @@ def _trusted_expectations(
     trusted_agi_run_attempt = _canonical_decimal(
         agi_run_attempt, "expected AGI run attempt"
     )
+    trusted_repository_sha = _digest(
+        repository_sha, "expected repository SHA", sha1=True
+    )
+    trusted_runner_name = _text(
+        runner_name, "expected runner name", maximum=64
+    )
+    trusted_runner_label = _text(
+        runner_label, "expected runner label", maximum=200
+    )
+    if trusted_runner_name != derive_runner_name(
+        TRUSTED_REPOSITORY,
+        trusted_repository_sha,
+        trusted_agi_run_id,
+        trusted_agi_run_attempt,
+    ):
+        raise ComparisonError(
+            "expected runner name does not bind the trusted repository, SHA, run and attempt"
+        )
+    if trusted_runner_label != derive_runner_label(
+        TRUSTED_REPOSITORY,
+        trusted_repository_sha,
+        trusted_agi_run_id,
+        trusted_agi_run_attempt,
+    ):
+        raise ComparisonError(
+            "expected runner label does not bind the trusted repository, SHA, run and attempt"
+        )
     trusted_ubuntu_job_name = _text(
         ubuntu_job_name, "expected Ubuntu job name", maximum=300
     )
@@ -883,9 +1000,7 @@ def _trusted_expectations(
             "trusted Ubuntu and AGI lane identities must be distinct"
         )
     return {
-        "repository_sha": _digest(
-            repository_sha, "expected repository SHA", sha1=True
-        ),
+        "repository_sha": trusted_repository_sha,
         "ubuntu_workflow_digest": _digest(
             ubuntu_workflow_digest, "expected Ubuntu workflow digest"
         ),
@@ -898,7 +1013,8 @@ def _trusted_expectations(
         "cohort_manifest_digest": _digest(
             cohort_manifest_digest, "expected cohort manifest digest"
         ),
-        "runner_identity": runner,
+        "runner_name": trusted_runner_name,
+        "runner_label": trusted_runner_label,
         "ubuntu_run_id": trusted_ubuntu_run_id,
         "ubuntu_run_attempt": trusted_ubuntu_run_attempt,
         "ubuntu_job_name": trusted_ubuntu_job_name,
@@ -956,13 +1072,6 @@ def _require_trusted_identity(
         raise ComparisonError(
             "AGI cohort manifest digest does not match the trusted expected value"
         )
-    if (
-        attestation["runner"]["name"] != expected["runner_identity"]
-        or attestation["runner"]["label"] != expected["runner_identity"]
-    ):
-        raise ComparisonError(
-            "AGI runner identity does not match the trusted expected value"
-        )
     for lane, result, run_id_key, run_attempt_key, job_name_key in (
         (
             "Ubuntu",
@@ -996,6 +1105,14 @@ def _require_trusted_identity(
             raise ComparisonError(
                 f"{lane} timestamp is outside the trusted evidence window"
             )
+    if attestation["runner"]["name"] != expected["runner_name"]:
+        raise ComparisonError(
+            "AGI runner name does not match the trusted expected value"
+        )
+    if attestation["runner"]["label"] != expected["runner_label"]:
+        raise ComparisonError(
+            "AGI runner label does not match the trusted expected value"
+        )
     if (
         attestation["cleanup"]["certificate_digest"]
         != expected["cleanup_certificate_digest"]
@@ -1041,7 +1158,8 @@ def compare_results(
     expected_agi_workflow_digest: object,
     expected_test_scope_digest: object,
     expected_cohort_manifest_digest: object,
-    expected_runner_identity: object,
+    expected_runner_name: object,
+    expected_runner_label: object,
     expected_ubuntu_run_id: object,
     expected_ubuntu_run_attempt: object,
     expected_ubuntu_job_name: object,
@@ -1060,7 +1178,8 @@ def compare_results(
         agi_workflow_digest=expected_agi_workflow_digest,
         test_scope_digest=expected_test_scope_digest,
         cohort_manifest_digest=expected_cohort_manifest_digest,
-        runner_identity=expected_runner_identity,
+        runner_name=expected_runner_name,
+        runner_label=expected_runner_label,
         ubuntu_run_id=expected_ubuntu_run_id,
         ubuntu_run_attempt=expected_ubuntu_run_attempt,
         ubuntu_job_name=expected_ubuntu_job_name,
@@ -1150,6 +1269,7 @@ def compare_results(
                 "workflow_digest": agi["workflow_digest"],
                 "test_scope_digest": agi["test_scope_digest"],
                 "runner_name": attestation["runner"]["name"],
+                "runner_label": attestation["runner"]["label"],
                 "cohort_id": attestation["cohort"]["id"],
             },
         },
@@ -1159,7 +1279,8 @@ def compare_results(
             "repository_sha": expected["repository_sha"],
             "test_scope_digest": expected["test_scope_digest"],
             "cohort_manifest_digest": expected["cohort_manifest_digest"],
-            "runner_identity": expected["runner_identity"],
+            "runner_name": expected["runner_name"],
+            "runner_label": expected["runner_label"],
             "ubuntu": {
                 "run_id": expected["ubuntu_run_id"],
                 "run_attempt": expected["ubuntu_run_attempt"],
@@ -1365,7 +1486,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--expected-agi-workflow-digest", required=True)
     parser.add_argument("--expected-test-scope-digest", required=True)
     parser.add_argument("--expected-cohort-manifest-digest", required=True)
-    parser.add_argument("--expected-runner-identity", required=True)
+    parser.add_argument("--expected-runner-name", required=True)
+    parser.add_argument("--expected-runner-label", required=True)
     parser.add_argument("--expected-ubuntu-run-id", required=True)
     parser.add_argument("--expected-ubuntu-run-attempt", required=True)
     parser.add_argument("--expected-ubuntu-job-name", required=True)
@@ -1396,7 +1518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_cohort_manifest_digest=(
                 arguments.expected_cohort_manifest_digest
             ),
-            expected_runner_identity=arguments.expected_runner_identity,
+            expected_runner_name=arguments.expected_runner_name,
+            expected_runner_label=arguments.expected_runner_label,
             expected_ubuntu_run_id=arguments.expected_ubuntu_run_id,
             expected_ubuntu_run_attempt=arguments.expected_ubuntu_run_attempt,
             expected_ubuntu_job_name=arguments.expected_ubuntu_job_name,

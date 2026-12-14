@@ -31,7 +31,7 @@ die() {
 usage() {
   printf '%s\n' \
     "Usage: attest-agi-cleanup.sh \\" \
-    "  --runner-name agi-libkrun-<40-hex>-r<run-id>-a<attempt> \\" \
+    "  --runner-name agi-libkrun-v1-<48-hex> \\" \
     "  --runner-label agi-libkrun-<40-hex>-r<run-id>-a<attempt> \\" \
     "  --runner-registration-id <positive-integer> \\" \
     "  --runner-group-name ecosystem-dashboard-agi --runner-group-id <positive-integer> \\" \
@@ -95,8 +95,9 @@ parse_arguments() {
     shift 2
   done
 
-  [[ "$RUNNER_NAME" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
-    && "$RUNNER_LABEL" == "$RUNNER_NAME" ]] || die "runner identity is invalid"
+  [[ "$RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ \
+    && "$RUNNER_LABEL" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ ]] \
+    || die "runner identity is invalid"
   [[ "$RUNNER_REGISTRATION_ID" =~ ^[1-9][0-9]{0,19}$ ]] \
     || die "runner registration ID is invalid"
   [[ "$RUNNER_GROUP_NAME" == ecosystem-dashboard-agi \
@@ -116,7 +117,15 @@ parse_arguments() {
     die "repository is invalid"
   fi
   [[ "$REPOSITORY_SHA" =~ ^[a-f0-9]{40}$ ]] || die "repository SHA is invalid"
-  [[ "$RUNNER_NAME" == "agi-libkrun-$REPOSITORY_SHA-r$RUN_ID-a$RUN_ATTEMPT" ]] \
+  local runner_name_digest derived_runner_name
+  runner_name_digest=$(printf \
+    'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+    "$REPOSITORY" "$REPOSITORY_SHA" "$RUN_ID" "$RUN_ATTEMPT" | \
+    $ATTEST_SHA256SUM) || die "unable to derive the runner name"
+  runner_name_digest=${runner_name_digest%%[[:space:]]*}
+  derived_runner_name="agi-libkrun-v1-${runner_name_digest:0:48}"
+  [[ "$RUNNER_NAME" == "$derived_runner_name" \
+    && "$RUNNER_LABEL" == "agi-libkrun-$REPOSITORY_SHA-r$RUN_ID-a$RUN_ATTEMPT" ]] \
     || die "runner identity must bind the repository SHA, run ID and attempt"
   if ((${#OUTPUT} > 4096)) \
     || [[ ! "$OUTPUT" =~ ^/[A-Za-z0-9._/-]+\.json$ \
@@ -128,7 +137,7 @@ parse_arguments() {
 
 configure_run_evidence_paths() {
   if [[ "${ATTEST_PRODUCTION_MODE:-false}" == true ]]; then
-    ATTEST_RUN_EVIDENCE_DIR="$ATTEST_EVIDENCE_ROOT/$RUNNER_NAME-$RUNNER_REGISTRATION_ID"
+    ATTEST_RUN_EVIDENCE_DIR="$ATTEST_EVIDENCE_ROOT/$RUNNER_LABEL-$RUNNER_REGISTRATION_ID"
     ATTEST_ENROLLMENT_RECEIPT="$ATTEST_RUN_EVIDENCE_DIR/enrollment-receipt.json"
     ATTEST_SOURCE_CERTIFICATE="$ATTEST_RUN_EVIDENCE_DIR/root-cleanup.txt"
     ATTEST_EXPECTED_OUTPUT="$ATTEST_RUN_EVIDENCE_DIR/cleanup-attestation.json"
@@ -229,7 +238,8 @@ read_enrollment_receipt() {
   "$ATTEST_PYTHON" - \
     "$ATTEST_ENROLLMENT_RECEIPT" "$ENROLLMENT_RECEIPT_SHA256" "$ATTEST_SOURCE_UID" \
     "$REPOSITORY" "$REPOSITORY_SHA" "$EXPECTED_WORKFLOW_REF" "$EXPECTED_REF" \
-    "$EXPECTED_EVENT" "$EXPECTED_JOB" "$RUNNER_NAME" "$RUNNER_REGISTRATION_ID" \
+    "$EXPECTED_EVENT" "$EXPECTED_JOB" "$RUNNER_NAME" "$RUNNER_LABEL" \
+    "$RUNNER_REGISTRATION_ID" \
     "$RUNNER_GROUP_NAME" "$RUNNER_GROUP_ID" "$RUN_ID" "$RUN_ATTEMPT" \
     "$PLAN_DIGEST" "$MANIFEST_DIGEST" "$WORKFLOW_DIGEST" "$TEST_SCOPE_DIGEST" \
     "$EXPECTED_HOST_IDENTITY_DIGEST" "$SOURCE_CERTIFICATE_ANCHOR" \
@@ -242,7 +252,7 @@ import sys
 
 (
     path, expected_digest, expected_uid, repository, repository_sha, workflow_ref,
-    git_ref, event_name, job_name, runner_name, registration_id,
+    git_ref, event_name, job_name, runner_name, runner_label, registration_id,
     runner_group_name, runner_group_id, run_id, run_attempt, plan_digest,
     manifest_digest, workflow_digest, test_scope_digest, host_identity_digest,
     source_certificate_anchor, cleanup_certificate_path, cleanup_attestation_path,
@@ -312,7 +322,7 @@ expected = {
     "run_id": run_id,
     "runner_group_id": runner_group_id,
     "runner_group_name": runner_group_name,
-    "runner_label": runner_name,
+    "runner_label": runner_label,
     "runner_name": runner_name,
     "runner_registration_id": registration_id,
     "schema": "arm-dashboard-agi-enrollment",
@@ -636,11 +646,11 @@ attest_cleanup() {
 }
 
 retire_attestation() {
-  local output expected_digest runner_name registration_id enrollment_digest
+  local output expected_digest runner_label registration_id enrollment_digest
   local metadata observed_digest run_directory source_certificate enrollment_receipt
   output=
   expected_digest=
-  runner_name=
+  runner_label=
   registration_id=
   enrollment_digest=
   local -a entries
@@ -649,21 +659,21 @@ retire_attestation() {
     case "$1" in
       --retire-output) set_once output "$2" ;;
       --expected-output-sha) set_once expected_digest "$2" ;;
-      --runner-name) set_once runner_name "$2" ;;
+      --runner-label) set_once runner_label "$2" ;;
       --runner-registration-id) set_once registration_id "$2" ;;
       --enrollment-receipt-sha256) set_once enrollment_digest "$2" ;;
       *) die "retirement option is unsupported" ;;
     esac
     shift 2
   done
-  [[ "$runner_name" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
+  [[ "$runner_label" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
     && "$registration_id" =~ ^[1-9][0-9]{0,19}$ ]] \
     || die "retirement runner identity is invalid"
   [[ "$expected_digest" =~ ^[a-f0-9]{64}$ ]] \
     || die "retirement output digest is invalid"
   [[ "$enrollment_digest" =~ ^[a-f0-9]{64}$ ]] \
     || die "retirement enrollment digest is invalid"
-  run_directory="$ATTEST_EVIDENCE_ROOT/$runner_name-$registration_id"
+  run_directory="$ATTEST_EVIDENCE_ROOT/$runner_label-$registration_id"
   source_certificate="$run_directory/root-cleanup.txt"
   enrollment_receipt="$run_directory/enrollment-receipt.json"
   [[ "$output" == "$run_directory/cleanup-attestation.json" ]] \

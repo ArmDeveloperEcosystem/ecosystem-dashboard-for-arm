@@ -200,12 +200,23 @@ MOCK_FD_PATH=/dev/fd/7
 MOCK_FD_TARGET=$SOURCE_CERTIFICATE
 export MOCK_FD_PATH MOCK_FD_TARGET
 
-RUNNER=agi-libkrun-0123456789abcdef0123456789abcdef01234567-r123456789-a2
-STALE_RUNNER=agi-libkrun-fedcba9876543210fedcba9876543210fedcba98-r123456789-a2
 REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
 SHA=0123456789abcdef0123456789abcdef01234567
+STALE_SHA=fedcba9876543210fedcba9876543210fedcba98
 RUN_ID=123456789
 RUN_ATTEMPT=2
+RUNNER_LABEL=agi-libkrun-$SHA-r$RUN_ID-a$RUN_ATTEMPT
+STALE_RUNNER_LABEL=agi-libkrun-$STALE_SHA-r$RUN_ID-a$RUN_ATTEMPT
+RUNNER_NAME_DIGEST=$(printf \
+  'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+  "$REPOSITORY" "$SHA" "$RUN_ID" "$RUN_ATTEMPT" | "$MOCKS/sha256sum")
+RUNNER_NAME_DIGEST=${RUNNER_NAME_DIGEST%%[[:space:]]*}
+RUNNER_NAME=agi-libkrun-v1-${RUNNER_NAME_DIGEST:0:48}
+STALE_RUNNER_NAME_DIGEST=$(printf \
+  'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+  "$REPOSITORY" "$STALE_SHA" "$RUN_ID" "$RUN_ATTEMPT" | "$MOCKS/sha256sum")
+STALE_RUNNER_NAME_DIGEST=${STALE_RUNNER_NAME_DIGEST%%[[:space:]]*}
+STALE_RUNNER_NAME=agi-libkrun-v1-${STALE_RUNNER_NAME_DIGEST:0:48}
 REGISTRATION_ID=987654321
 RUNNER_GROUP_NAME=ecosystem-dashboard-agi
 RUNNER_GROUP_ID=4321
@@ -223,7 +234,7 @@ HOST_DIGEST=${HOST_DIGEST%%[[:space:]]*}
 write_enrollment_receipt() {
   python3 - \
     "$ENROLLMENT_RECEIPT" "$SOURCE_CERTIFICATE" "$EXPECTED_ATTESTATION_OUTPUT" \
-    "$REPOSITORY" "$SHA" "$RUNNER" "$REGISTRATION_ID" "$RUNNER_GROUP_NAME" \
+    "$REPOSITORY" "$SHA" "$RUNNER_NAME" "$RUNNER_LABEL" "$REGISTRATION_ID" "$RUNNER_GROUP_NAME" \
     "$RUNNER_GROUP_ID" "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" \
     "$WORKFLOW" "$TEST_SCOPE" "$HOST_DIGEST" "$SOURCE_CERTIFICATE_ANCHOR" <<'PY'
 import json
@@ -232,7 +243,7 @@ import sys
 
 (
     output, cleanup_certificate_path, cleanup_attestation_path, repository,
-    repository_sha, runner_name, registration_id, runner_group_name,
+    repository_sha, runner_name, runner_label, registration_id, runner_group_name,
     runner_group_id, run_id, run_attempt, plan_digest, manifest_digest,
     workflow_digest, test_scope_digest, host_identity_digest,
     source_certificate_anchor,
@@ -253,7 +264,7 @@ payload = {
     "run_id": run_id,
     "runner_group_id": runner_group_id,
     "runner_group_name": runner_group_name,
-    "runner_label": runner_name,
+    "runner_label": runner_label,
     "runner_name": runner_name,
     "runner_registration_id": registration_id,
     "schema": "arm-dashboard-agi-enrollment",
@@ -279,8 +290,9 @@ write_source_certificate() {
   local run_id=${1:-$RUN_ID} attempt=${2:-$RUN_ATTEMPT}
   local plan=${3:-$PLAN} manifest=${4:-$MANIFEST}
   local workflow=${5:-$WORKFLOW} scope=${6:-$TEST_SCOPE}
-  local runner=${7:-$RUNNER} host=${8:-$HOST_DIGEST} completed=${9:-$COMPLETED_AT}
-  local registration_id=${10:-$REGISTRATION_ID}
+  local runner_name=${7:-$RUNNER_NAME} runner_label=${8:-$RUNNER_LABEL}
+  local host=${9:-$HOST_DIGEST} completed=${10:-$COMPLETED_AT}
+  local registration_id=${11:-$REGISTRATION_ID}
   rm -f "$SOURCE_CERTIFICATE"
   {
     printf 'schema=arm-dashboard-agi-root-cleanup\n'
@@ -291,8 +303,8 @@ write_source_certificate() {
     printf 'git_ref=refs/heads/main\n'
     printf 'event_name=workflow_dispatch\n'
     printf 'job_name=test-libkrun\n'
-    printf 'runner_name=%s\n' "$runner"
-    printf 'runner_label=%s\n' "$runner"
+    printf 'runner_name=%s\n' "$runner_name"
+    printf 'runner_label=%s\n' "$runner_label"
     printf 'runner_registration_id=%s\n' "$registration_id"
     printf 'runner_group_name=%s\n' "$RUNNER_GROUP_NAME"
     printf 'runner_group_id=%s\n' "$RUNNER_GROUP_ID"
@@ -316,7 +328,7 @@ write_source_certificate() {
 run_attester() {
   local output=$1
   attest_cleanup \
-    --runner-name "$RUNNER" --runner-label "$RUNNER" \
+    --runner-name "$RUNNER_NAME" --runner-label "$RUNNER_LABEL" \
     --runner-registration-id "$REGISTRATION_ID" \
     --runner-group-name "$RUNNER_GROUP_NAME" --runner-group-id "$RUNNER_GROUP_ID" \
     --enrollment-receipt-sha256 "$ENROLLMENT_RECEIPT_SHA256" \
@@ -442,7 +454,7 @@ expect_failure old-run-replay run_attester "$OUTPUT_PARENT/old-run.json"
 write_source_certificate "$RUN_ID" 3
 expect_failure wrong-attempt run_attester "$OUTPUT_PARENT/attempt.json"
 write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" \
-  "$RUNNER" "$HOST_DIGEST" "$COMPLETED_AT" 123456789
+  "$RUNNER_NAME" "$RUNNER_LABEL" "$HOST_DIGEST" "$COMPLETED_AT" 123456789
 expect_failure wrong-registration-id run_attester "$OUTPUT_PARENT/registration-id.json"
 write_source_certificate
 chmod u+w "$SOURCE_CERTIFICATE"
@@ -466,12 +478,15 @@ write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "${WORKFLO
 expect_failure wrong-workflow-digest run_attester "$OUTPUT_PARENT/workflow.json"
 write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "${TEST_SCOPE/d/e}"
 expect_failure wrong-scope-digest run_attester "$OUTPUT_PARENT/scope.json"
-write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" "$STALE_RUNNER"
+write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" \
+  "$STALE_RUNNER_NAME" "$STALE_RUNNER_LABEL"
 expect_failure stale-runner run_attester "$OUTPUT_PARENT/runner.json"
-write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" "$RUNNER" \
+write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" \
+  "$RUNNER_NAME" "$RUNNER_LABEL" \
   eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 expect_failure unrelated-clean-host run_attester "$OUTPUT_PARENT/host.json"
-write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" "$RUNNER" "$HOST_DIGEST" \
+write_source_certificate "$RUN_ID" "$RUN_ATTEMPT" "$PLAN" "$MANIFEST" "$WORKFLOW" "$TEST_SCOPE" \
+  "$RUNNER_NAME" "$RUNNER_LABEL" "$HOST_DIGEST" \
   2000-01-01T00:00:00Z
 expect_failure stale-certificate run_attester "$OUTPUT_PARENT/stale.json"
 
@@ -567,7 +582,7 @@ unset MOCK_CLEANUP_SERVICE_STATE
 
 if [[ "$EUID" -ne 0 ]]; then
   expect_failure root-gate "$ATTESTER" \
-    --runner-name "$RUNNER" --runner-label "$RUNNER" \
+    --runner-name "$RUNNER_NAME" --runner-label "$RUNNER_LABEL" \
     --runner-registration-id "$REGISTRATION_ID" \
     --runner-group-name "$RUNNER_GROUP_NAME" --runner-group-id "$RUNNER_GROUP_ID" \
     --enrollment-receipt-sha256 "$ENROLLMENT_RECEIPT_SHA256" \

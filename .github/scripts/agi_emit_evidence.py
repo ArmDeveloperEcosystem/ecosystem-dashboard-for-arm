@@ -157,7 +157,7 @@ def build_evidence(
 ) -> dict[str, Any]:
     """Validate one package result and bind it to trusted execution identity."""
 
-    _validate_repository(repository)
+    trusted_repository = _validate_repository(repository)
     result = _contract_call(comparator.validate_ubuntu_input, package_payload)
 
     trusted_sha = _trusted_digest(repository_sha, "repository SHA", sha1=True)
@@ -207,6 +207,28 @@ def build_evidence(
     trusted_runner_label = _trusted_text(
         runner_label, "runner label", maximum=200
     )
+    expected_runner_name = _contract_call(
+        comparator.derive_runner_name,
+        trusted_repository,
+        trusted_sha,
+        trusted_run_id,
+        trusted_run_attempt,
+    )
+    expected_runner_label = _contract_call(
+        comparator.derive_runner_label,
+        trusted_repository,
+        trusted_sha,
+        trusted_run_id,
+        trusted_run_attempt,
+    )
+    if trusted_runner_name != expected_runner_name:
+        raise EvidenceError(
+            "runner name does not match the trusted repository, SHA, run and attempt"
+        )
+    if trusted_runner_label != expected_runner_label:
+        raise EvidenceError(
+            "runner label does not match the trusted repository, SHA, run and attempt"
+        )
     trusted_cohort_id = _trusted_text(cohort_id, "cohort ID", maximum=200)
     trusted_os_id = _trusted_text(os_id, "OS ID", maximum=64)
     trusted_os_version = _trusted_text(

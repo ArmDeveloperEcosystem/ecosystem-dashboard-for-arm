@@ -53,6 +53,9 @@ on:
       cohort_id:
         description: Reviewed cohort identifier
         value: ${{ jobs.test-libkrun.outputs.cohort_id }}
+      runner_name:
+        description: Internally derived one-job runner name
+        value: ${{ jobs.test-libkrun.outputs.runner_name }}
       runner_label:
         description: Internally derived one-job runner label
         value: ${{ jobs.test-libkrun.outputs.runner_label }}
@@ -193,6 +196,7 @@ jobs:
       manifest_digest: ${{ steps.trust.outputs.manifest_digest }}
       plan_digest: ${{ steps.trust.outputs.plan_digest }}
       cohort_id: ${{ steps.trust.outputs.cohort_id }}
+      runner_name: ${{ steps.trust.outputs.runner_name }}
       runner_label: ${{ steps.trust.outputs.runner_label }}
       expected_os_delta_reason: ${{ steps.trust.outputs.expected_os_delta_reason }}
       publishable: "false"
@@ -260,7 +264,40 @@ jobs:
           EXPECTED_OS_DELTA_REASON: ${{ inputs.expected_os_delta_reason }}
         run: |
           set -euo pipefail
-          test "$RUNNER_NAME" = "$DERIVED_RUNNER_LABEL"
+          expected_runner_name=$(python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["TRUSTED_REPOSITORY_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          if repository != "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm":
+              raise SystemExit("runner name repository binding is invalid")
+          if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+              raise SystemExit("runner name SHA binding is invalid")
+          if re.fullmatch(r"[1-9][0-9]*", run_id) is None or \
+                  re.fullmatch(r"[1-9][0-9]*", run_attempt) is None:
+              raise SystemExit("runner name run binding is invalid")
+          material = (
+              b"arm-dashboard-agi-runner-name-v1\0"
+              + repository.encode("ascii")
+              + b"\0"
+              + sha.encode("ascii")
+              + b"\0"
+              + run_id.encode("ascii")
+              + b"\0"
+              + run_attempt.encode("ascii")
+          )
+          print("agi-libkrun-v1-" + hashlib.sha256(material).hexdigest()[:48])
+          PY
+          )
+          expected_runner_label="agi-libkrun-${TRUSTED_REPOSITORY_SHA}-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
+          [[ "$expected_runner_name" =~ ^agi-libkrun-v1-[0-9a-f]{48}$ ]]
+          test "${#expected_runner_name}" -le 64
+          test "$RUNNER_NAME" = "$expected_runner_name"
+          test "$DERIVED_RUNNER_LABEL" = "$expected_runner_label"
 
           [[ "$EXPECTED_WORKFLOW_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           [[ "$EXPECTED_TEST_SCOPE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
@@ -307,6 +344,7 @@ jobs:
             echo "manifest_digest=$EXPECTED_MANIFEST_DIGEST"
             echo "plan_digest=$EXPECTED_PLAN_DIGEST"
             echo "cohort_id=$EXPECTED_COHORT_ID"
+            echo "runner_name=$expected_runner_name"
             echo "runner_label=$DERIVED_RUNNER_LABEL"
             echo "expected_os_delta_reason=$EXPECTED_OS_DELTA_REASON"
           } >> "$GITHUB_OUTPUT"
@@ -315,11 +353,44 @@ jobs:
         run: |
           set -euo pipefail
           exec 3>&1
+          expected_runner_name=$(python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+
+          repository = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["TRUSTED_REPOSITORY_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          if repository != "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm":
+              raise SystemExit("runner name repository binding is invalid")
+          if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+              raise SystemExit("runner name SHA binding is invalid")
+          if re.fullmatch(r"[1-9][0-9]*", run_id) is None or \
+                  re.fullmatch(r"[1-9][0-9]*", run_attempt) is None:
+              raise SystemExit("runner name run binding is invalid")
+          material = (
+              b"arm-dashboard-agi-runner-name-v1\0"
+              + repository.encode("ascii")
+              + b"\0"
+              + sha.encode("ascii")
+              + b"\0"
+              + run_id.encode("ascii")
+              + b"\0"
+              + run_attempt.encode("ascii")
+          )
+          print("agi-libkrun-v1-" + hashlib.sha256(material).hexdigest()[:48])
+          PY
+          )
+          expected_runner_label="agi-libkrun-${TRUSTED_REPOSITORY_SHA}-r${GITHUB_RUN_ID}-a${GITHUB_RUN_ATTEMPT}"
           test "$(uname -m)" = aarch64
           grep -Fx 'VERSION_ID="26.04"' /etc/os-release
           test "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p')" = Neoverse-V3AE
           test "$(id -un)" = github-runner-libkrun-control
-          test "$RUNNER_NAME" = "$DERIVED_RUNNER_LABEL"
+          [[ "$expected_runner_name" =~ ^agi-libkrun-v1-[0-9a-f]{48}$ ]]
+          test "${#expected_runner_name}" -le 64
+          test "$RUNNER_NAME" = "$expected_runner_name"
+          test "$DERIVED_RUNNER_LABEL" = "$expected_runner_label"
           test ! -e /dev/kvm
           for private_mount in \
             "$AGI_WORK_ROOT" "$AGI_WORK_ROOT/_temp" "$AGI_JOB_TEMP" \
@@ -955,6 +1026,7 @@ jobs:
           import json
           import os
           import platform
+          import re
           import subprocess
           from datetime import datetime
           from pathlib import Path
@@ -995,8 +1067,38 @@ jobs:
               raise SystemExit("trusted AGI lane is not aarch64")
           if not kernel_release or not cpu_model:
               raise SystemExit("trusted AGI host identity is incomplete")
-          if runner_name != runner_label:
-              raise SystemExit("trusted runner name and derived label differ")
+          repository = required("GITHUB_REPOSITORY")
+          sha = required("TRUSTED_REPOSITORY_SHA")
+          run_id = required("GITHUB_RUN_ID")
+          run_attempt = required("GITHUB_RUN_ATTEMPT")
+          if repository != "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm":
+              raise SystemExit("trusted runner repository binding is invalid")
+          if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+              raise SystemExit("trusted runner SHA binding is invalid")
+          if re.fullmatch(r"[1-9][0-9]*", run_id) is None or \
+                  re.fullmatch(r"[1-9][0-9]*", run_attempt) is None:
+              raise SystemExit("trusted runner run binding is invalid")
+          material = (
+              b"arm-dashboard-agi-runner-name-v1\0"
+              + repository.encode("ascii")
+              + b"\0"
+              + sha.encode("ascii")
+              + b"\0"
+              + run_id.encode("ascii")
+              + b"\0"
+              + run_attempt.encode("ascii")
+          )
+          expected_runner_name = (
+              "agi-libkrun-v1-" + hashlib.sha256(material).hexdigest()[:48]
+          )
+          expected_runner_label = f"agi-libkrun-{sha}-r{run_id}-a{run_attempt}"
+          if len(expected_runner_name) > 64 or \
+                  re.fullmatch(r"agi-libkrun-v1-[0-9a-f]{48}", runner_name) is None:
+              raise SystemExit("trusted runner name is invalid")
+          if runner_name != expected_runner_name:
+              raise SystemExit("trusted runner name does not match its run binding")
+          if runner_label != expected_runner_label:
+              raise SystemExit("trusted runner label does not match its run binding")
           if datetime.fromisoformat(completed_at.replace("Z", "+00:00")) < \
                   datetime.fromisoformat(started_at.replace("Z", "+00:00")):
               raise SystemExit("trusted AGI completion precedes lane start")

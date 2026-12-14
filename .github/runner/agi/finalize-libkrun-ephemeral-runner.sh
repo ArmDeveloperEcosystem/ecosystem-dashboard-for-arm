@@ -4,7 +4,7 @@ umask 077
 
 ORGANIZATION=ArmDeveloperEcosystem
 REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
-RUNNER_NAME=${1:-}
+RUNNER_LABEL=${1:-}
 RUNNER_REGISTRATION_ID=${2:-}
 RUNNER_GROUP_NAME=ecosystem-dashboard-agi
 RUNNER_GROUP_ID=${3:-}
@@ -35,7 +35,7 @@ if [[ "$#" -ne 13 ]]; then
   usage
   exit 1
 fi
-if [[ ! "$RUNNER_NAME" =~ ^agi-libkrun-([a-f0-9]{40})-r([1-9][0-9]{0,19})-a([1-9][0-9]{0,5})$ ]]; then
+if [[ ! "$RUNNER_LABEL" =~ ^agi-libkrun-([a-f0-9]{40})-r([1-9][0-9]{0,19})-a([1-9][0-9]{0,5})$ ]]; then
   usage
   exit 1
 fi
@@ -52,6 +52,31 @@ fi
 if [[ "$RUNNER_BOUND_RUN_ID" != "$RUN_ID" \
   || "$RUNNER_BOUND_RUN_ATTEMPT" != "$RUN_ATTEMPT" ]]; then
   echo "The runner identity is not bound to this GitHub run and attempt." >&2
+  exit 1
+fi
+RUNNER_NAME=$(python3 - "$REPOSITORY" "$REPOSITORY_SHA" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
+import hashlib
+import sys
+
+repository, repository_sha, run_id, run_attempt = sys.argv[1:]
+digest = hashlib.sha256(
+    b"\0".join(
+        value.encode("ascii")
+        for value in (
+            "arm-dashboard-agi-runner-name-v1",
+            repository,
+            repository_sha,
+            run_id,
+            run_attempt,
+        )
+    )
+).hexdigest()
+print(f"agi-libkrun-v1-{digest[:48]}")
+PY
+)
+if [[ ! "$RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ \
+  || "${#RUNNER_NAME}" -gt 64 ]]; then
+  echo "The deterministic GitHub runner name is invalid." >&2
   exit 1
 fi
 for digest in \
@@ -145,8 +170,9 @@ echo "runner_group_identity=verified"
 classify_ephemeral_registration() {
   local expected_id=$1
   local expected_name=$2
-  local protected_group_rows=$3
-  local organization_rows=$4
+  local expected_label=$3
+  local protected_group_rows=$4
+  local organization_rows=$5
   local row
   local -a protected_group_matches=()
   local -a organization_matches=()
@@ -169,11 +195,11 @@ classify_ephemeral_registration() {
     return 1
   fi
 
-  local group_id group_name group_status group_busy
-  local organization_id organization_name organization_status organization_busy
-  IFS=$'\t' read -r group_id group_name group_status group_busy \
+  local group_id group_name group_status group_busy group_labels
+  local organization_id organization_name organization_status organization_busy organization_labels
+  IFS=$'\t' read -r group_id group_name group_status group_busy group_labels \
     <<< "${protected_group_matches[0]}"
-  IFS=$'\t' read -r organization_id organization_name organization_status organization_busy \
+  IFS=$'\t' read -r organization_id organization_name organization_status organization_busy organization_labels \
     <<< "${organization_matches[0]}"
   if [[ "$group_id" != "$expected_id" || "$group_name" != "$expected_name" \
     || "$organization_id" != "$expected_id" || "$organization_name" != "$expected_name" ]]; then
@@ -185,34 +211,39 @@ classify_ephemeral_registration() {
     echo "Runner $expected_name has not reached the required offline, idle state." >&2
     return 1
   fi
+  if [[ ",$group_labels," != *,$expected_label,* \
+    || ",$organization_labels," != *,$expected_label,* ]]; then
+    echo "Protected runner registration does not contain the planned routing label." >&2
+    return 1
+  fi
   printf '%s\n' present_in_protected_group
 }
 # END_EPHEMERAL_REGISTRATION_CLASSIFIER
 
 if ! protected_group_runner_rows=$(
   gh api "orgs/$ORGANIZATION/actions/runner-groups/$RUNNER_GROUP_ID/runners" --paginate \
-    --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID or .name == \"$RUNNER_NAME\") | [.id, .name, .status, .busy] | @tsv"
+    --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID) | [.id, .name, .status, .busy, (.labels | map(.name) | join(\",\"))] | @tsv"
 ); then
   echo "Unable to query the prepared registration in the protected runner group." >&2
   exit 1
 fi
 if ! organization_runner_rows=$(
   gh api "orgs/$ORGANIZATION/actions/runners" --paginate \
-    --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID or .name == \"$RUNNER_NAME\") | [.id, .name, .status, .busy] | @tsv"
+    --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID) | [.id, .name, .status, .busy, (.labels | map(.name) | join(\",\"))] | @tsv"
 ); then
   echo "Unable to query the prepared registration across organization runners." >&2
   exit 1
 fi
 if ! RUNNER_REGISTRATION_STATE=$(
   classify_ephemeral_registration \
-    "$RUNNER_REGISTRATION_ID" "$RUNNER_NAME" \
+    "$RUNNER_REGISTRATION_ID" "$RUNNER_NAME" "$RUNNER_LABEL" \
     "$protected_group_runner_rows" "$organization_runner_rows"
 ); then
   exit 1
 fi
 echo "runner_registration_state=$RUNNER_REGISTRATION_STATE"
 
-REMOTE_EVIDENCE_DIR="/var/lib/agi-libkrun-evidence/$RUNNER_NAME-$RUNNER_REGISTRATION_ID"
+REMOTE_EVIDENCE_DIR="/var/lib/agi-libkrun-evidence/$RUNNER_LABEL-$RUNNER_REGISTRATION_ID"
 REMOTE_ATTESTATION_OUTPUT="$REMOTE_EVIDENCE_DIR/cleanup-attestation.json"
 CAPTURE=$(mktemp "${TMPDIR:-/tmp}/agi-cleanup-attestation.XXXXXXXX")
 trap 'rm -f -- "$CAPTURE"' EXIT HUP INT TERM
@@ -223,27 +254,28 @@ ssh \
   -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
   -o StrictHostKeyChecking=yes \
   "$AGI_HOST" \
-  "bash -s -- '$RUNNER_NAME' '$RUNNER_REGISTRATION_ID' '$RUNNER_GROUP_NAME' '$RUNNER_GROUP_ID' '$ENROLLMENT_RECEIPT_SHA256' '$EXPECTED_HOST_IDENTITY_DIGEST' '$SOURCE_CERTIFICATE_ANCHOR' '$RUN_ID' '$RUN_ATTEMPT' '$PLAN_DIGEST' '$MANIFEST_DIGEST' '$WORKFLOW_DIGEST' '$TEST_SCOPE_DIGEST' '$REPOSITORY_SHA' '$REMOTE_ATTESTATION_OUTPUT'" \
+  "bash -s -- '$RUNNER_NAME' '$RUNNER_LABEL' '$RUNNER_REGISTRATION_ID' '$RUNNER_GROUP_NAME' '$RUNNER_GROUP_ID' '$ENROLLMENT_RECEIPT_SHA256' '$EXPECTED_HOST_IDENTITY_DIGEST' '$SOURCE_CERTIFICATE_ANCHOR' '$RUN_ID' '$RUN_ATTEMPT' '$PLAN_DIGEST' '$MANIFEST_DIGEST' '$WORKFLOW_DIGEST' '$TEST_SCOPE_DIGEST' '$REPOSITORY_SHA' '$REMOTE_ATTESTATION_OUTPUT'" \
   > "$CAPTURE" <<'REMOTE'
 set -euo pipefail
 runner_name=$1
-registration_id=$2
-runner_group_name=$3
-runner_group_id=$4
-enrollment_receipt_sha256=$5
-host_identity_digest=$6
-source_certificate_anchor=$7
-run_id=$8
-run_attempt=$9
-plan_digest=${10}
-manifest_digest=${11}
-workflow_digest=${12}
-test_scope_digest=${13}
-repository_sha=${14}
-output=${15}
+runner_label=$2
+registration_id=$3
+runner_group_name=$4
+runner_group_id=$5
+enrollment_receipt_sha256=$6
+host_identity_digest=$7
+source_certificate_anchor=$8
+run_id=$9
+run_attempt=${10}
+plan_digest=${11}
+manifest_digest=${12}
+workflow_digest=${13}
+test_scope_digest=${14}
+repository_sha=${15}
+output=${16}
 sudo -n /usr/local/libexec/agi-libkrun-cleanup-attester \
   --runner-name "$runner_name" \
-  --runner-label "$runner_name" \
+  --runner-label "$runner_label" \
   --runner-registration-id "$registration_id" \
   --runner-group-name "$runner_group_name" \
   --runner-group-id "$runner_group_id" \
@@ -262,7 +294,7 @@ sudo -n /usr/local/libexec/agi-libkrun-cleanup-attester \
 REMOTE
 
 ATTESTATION_RESULT=$(python3 - \
-  "$CAPTURE" "$LOCAL_ATTESTATION_OUTPUT" "$RUNNER_NAME" "$RUNNER_REGISTRATION_ID" \
+  "$CAPTURE" "$LOCAL_ATTESTATION_OUTPUT" "$RUNNER_NAME" "$RUNNER_LABEL" "$RUNNER_REGISTRATION_ID" \
   "$RUNNER_GROUP_NAME" "$RUNNER_GROUP_ID" "$ENROLLMENT_RECEIPT_SHA256" \
   "$EXPECTED_HOST_IDENTITY_DIGEST" "$SOURCE_CERTIFICATE_ANCHOR" \
   "$RUN_ID" "$RUN_ATTEMPT" "$PLAN_DIGEST" "$MANIFEST_DIGEST" \
@@ -278,6 +310,7 @@ import sys
     capture_path,
     output_path,
     runner_name,
+    runner_label,
     registration_id,
     runner_group_name,
     runner_group_id,
@@ -366,7 +399,7 @@ expected_values = {
     "run_id": run_id,
     "runner_group_id": runner_group_id,
     "runner_group_name": runner_group_name,
-    "runner_label": runner_name,
+    "runner_label": runner_label,
     "runner_name": runner_name,
     "runner_registration_id": registration_id,
     "schema": "arm-dashboard-agi-cleanup-attestation",
@@ -468,7 +501,7 @@ remaining_runner_rows=unverified
 for query_attempt in 1 2 3 4 5; do
   if ! remaining_runner_rows=$(
     gh api "orgs/$ORGANIZATION/actions/runners" --paginate \
-      --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID or .name == \"$RUNNER_NAME\") | [.id, .name] | @tsv"
+      --jq ".runners[] | select(.id == $RUNNER_REGISTRATION_ID) | [.id, .name] | @tsv"
   ); then
     echo "Unable to verify final organization-wide runner absence." >&2
     exit 1
@@ -489,27 +522,28 @@ ssh \
   -o UserKnownHostsFile="$KNOWN_HOSTS_FILE" \
   -o StrictHostKeyChecking=yes \
   "$AGI_HOST" \
-  "bash -s -- '$REMOTE_ATTESTATION_OUTPUT' '$ATTESTATION_SHA' '$RUNNER_NAME' '$RUNNER_REGISTRATION_ID' '$ENROLLMENT_RECEIPT_SHA256'" <<'REMOTE'
+  "bash -s -- '$REMOTE_ATTESTATION_OUTPUT' '$ATTESTATION_SHA' '$RUNNER_LABEL' '$RUNNER_REGISTRATION_ID' '$ENROLLMENT_RECEIPT_SHA256'" <<'REMOTE'
 set -euo pipefail
 output=$1
 digest=$2
-runner_name=$3
+runner_label=$3
 registration_id=$4
 enrollment_digest=$5
 sudo -n /usr/local/libexec/agi-libkrun-cleanup-attester \
   --retire-output "$output" \
   --expected-output-sha "$digest" \
-  --runner-name "$runner_name" \
+  --runner-label "$runner_label" \
   --runner-registration-id "$registration_id" \
   --enrollment-receipt-sha256 "$enrollment_digest"
 test ! -e /usr/local/libexec/agi-libkrun-cleanup-attester
 test ! -e "$output"
-test ! -e "/var/lib/agi-libkrun-evidence/$runner_name-$registration_id"
+test ! -e "/var/lib/agi-libkrun-evidence/$runner_label-$registration_id"
 test ! -e /var/lib/agi-libkrun-evidence
 REMOTE
 
 echo "cleanup_attestation_retirement=verified"
 echo "runner_name=$RUNNER_NAME"
+echo "runner_label=$RUNNER_LABEL"
 echo "runner_registration_id=$RUNNER_REGISTRATION_ID"
 echo "runner_group_name=$RUNNER_GROUP_NAME"
 echo "runner_group_id=$RUNNER_GROUP_ID"

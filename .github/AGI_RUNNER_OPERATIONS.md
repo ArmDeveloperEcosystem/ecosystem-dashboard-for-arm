@@ -197,8 +197,11 @@ operator_field() {
   python3 "$OPERATOR_TOOL" field --receipt "$1" --name "$2"
 }
 export RUNNER_LABEL=$(operator_field "$PLAN_RECEIPT" runner_label)
+export RUNNER_NAME=$(operator_field "$PLAN_RECEIPT" runner_name)
 test "$RUNNER_LABEL" = \
   "agi-libkrun-$REVIEWED_SHA-r$RUN_ID-a$RUN_ATTEMPT"
+[[ "$RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ ]]
+test "${#RUNNER_NAME}" -le 64
 ```
 
 ## Exact CRB Checkout And Token Staging
@@ -268,6 +271,7 @@ crb_field() {
 }
 test "$(crb_field "$CRB_PLAN_RECEIPT" repository_sha)" = "$REVIEWED_SHA"
 export RUNNER_LABEL=$(crb_field "$CRB_PLAN_RECEIPT" runner_label)
+export RUNNER_NAME=$(crb_field "$CRB_PLAN_RECEIPT" runner_name)
 export RUN_ID=$(crb_field "$CRB_PLAN_RECEIPT" run_id)
 export RUN_ATTEMPT=$(crb_field "$CRB_PLAN_RECEIPT" run_attempt)
 export PLAN_DIGEST=$(crb_field "$CRB_PLAN_RECEIPT" plan_digest)
@@ -488,6 +492,8 @@ python3 "$OPERATOR_TOOL" preparation \
   --output "$PREPARATION_RECEIPT"
 test "$(operator_field "$PREPARATION_RECEIPT" runner_label)" = \
   "$RUNNER_LABEL"
+test "$(operator_field "$PREPARATION_RECEIPT" runner_name)" = \
+  "$RUNNER_NAME"
 ssh -o BatchMode=yes -o IdentitiesOnly=yes \
   -o UserKnownHostsFile="$AGI_KNOWN_HOSTS_FILE" \
   -o StrictHostKeyChecking=yes "$AGI_HOST" \
