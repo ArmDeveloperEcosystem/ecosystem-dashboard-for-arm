@@ -336,8 +336,8 @@ grep -Fq 'Refusing to replace an existing cleanup certificate.' "$CLEANUP"
   EXPECTED_CLEANUP_CERTIFICATE=$EXPECTED_EVIDENCE_DIRECTORY/root-cleanup.txt
   mkdir -p "$EXPECTED_EVIDENCE_DIRECTORY"
   touch "$EXPECTED_ENROLLMENT_RECEIPT" "$EXPECTED_CLEANUP_CERTIFICATE"
-  # Called by the extracted checks below.
-  # shellcheck disable=SC2329
+  # Called indirectly by the extracted production predicate.
+  # shellcheck disable=SC2317,SC2329
   stat() {
     case "$2:$3" in
       "%U:%G:%a:$ATTESTER") echo root:root:755 ;;
