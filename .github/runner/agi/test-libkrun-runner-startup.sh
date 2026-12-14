@@ -80,6 +80,16 @@ if grep -Fq -- '--name "$EPHEMERAL_LABEL"' "$PREPARE"; then
 fi
 grep -Fq 'systemctl reset-failed "$SERVICE" "$CLEANUP_SERVICE"' "$PREPARE"
 grep -Fq 'rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"' "$PREPARE"
+test "$(grep -Fc 'count_matching_processes \' "$PREPARE")" -eq 2
+test "$(awk '
+  previous ~ /^[[:space:]]+trap - ERR$/ && $0 ~ /count_matching_processes/ { count++ }
+  { previous = $0 }
+  END { print count + 0 }
+' "$PREPARE")" -eq 2
+if grep -Eq 'listener_count=\$\(pgrep .+\| wc -l\)' "$PREPARE"; then
+  echo "Listener counts must handle pgrep's no-match status under pipefail." >&2
+  exit 1
+fi
 grep -Fq 'EXPECTED_RUNNER_GROUP_ID=${10:-}' "$PREPARE"
 grep -Fq 'payload.get("agentId")' "$PREPARE" "$ADMISSION" "$CLEANUP"
 grep -Fq 'install -m 0755 -o root -g root \' "$PREPARE"
@@ -183,6 +193,38 @@ if python3 "$PAYLOAD_FIXTURE/check.py" \
   exit 1
 fi
 rm -rf "$PAYLOAD_FIXTURE"
+trap - EXIT HUP INT TERM
+
+PROCESS_COUNT_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-process-count.XXXXXXXX")
+trap 'rm -rf "$PROCESS_COUNT_FIXTURE"' EXIT HUP INT TERM
+awk '
+  $0 == "# BEGIN_PROCESS_COUNT_HELPER" { capture = 1; next }
+  capture && $0 == "# END_PROCESS_COUNT_HELPER" { exit }
+  capture { print }
+' "$PREPARE" > "$PROCESS_COUNT_FIXTURE/helper.sh"
+bash -c '
+  set -Eeuo pipefail
+  source "$1"
+  ERR_LOG="$1.err-trap"
+  trap '\''printf "rollback:%s\n" "$?" >> "$ERR_LOG"'\'' ERR
+  pgrep() { return 1; }
+  test "$(trap - ERR; count_matching_processes runner pattern)" = 0
+  test ! -e "$ERR_LOG"
+  pgrep() { printf "101\n"; }
+  test "$(trap - ERR; count_matching_processes runner pattern)" = 1
+  pgrep() { printf "101\n202\n"; }
+  test "$(trap - ERR; count_matching_processes runner pattern)" = 2
+  pgrep() { return 2; }
+  set +e
+  fatal_output=$(trap - ERR; count_matching_processes runner pattern 2>/dev/null)
+  fatal_status=$?
+  set -e
+  test "$fatal_status" -eq 2
+  test -z "$fatal_output"
+  test "$(wc -l < "$ERR_LOG")" -eq 1
+  rm -f "$ERR_LOG"
+' _ "$PROCESS_COUNT_FIXTURE/helper.sh"
+rm -rf "$PROCESS_COUNT_FIXTURE"
 trap - EXIT HUP INT TERM
 
 grep -Fq 'schema=arm-dashboard-agi-root-cleanup' "$CLEANUP"

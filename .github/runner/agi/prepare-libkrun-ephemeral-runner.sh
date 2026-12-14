@@ -222,6 +222,24 @@ read_host_identity_digest() {
   printf '%s' "$digest"
 }
 
+# BEGIN_PROCESS_COUNT_HELPER
+count_matching_processes() {
+  local account=$1 pattern=$2 matches status
+  if matches=$(pgrep -u "$account" -f "$pattern"); then
+    printf '%s\n' "$matches" | awk 'NF { count++ } END { print count + 0 }'
+    return 0
+  else
+    status=$?
+  fi
+  if [[ "$status" -eq 1 ]]; then
+    printf '0\n'
+    return 0
+  fi
+  echo "Unable to enumerate processes for account $account." >&2
+  return "$status"
+}
+# END_PROCESS_COUNT_HELPER
+
 HOST_IDENTITY_DIGEST=$(read_host_identity_digest) || {
   echo "Unable to bind preparation to the current AGI host and boot." >&2
   exit 1
@@ -254,7 +272,11 @@ if ! systemctl is-active --quiet "$SHARED_SERVICE" \
   echo "The permanent AGI runner must be active and enabled before preparation." >&2
   exit 1
 fi
-shared_listener_count=$(pgrep -u github-runner -f '^/opt/actions-runner/bin/Runner.Listener run$' | wc -l)
+shared_listener_count=$(
+  trap - ERR
+  count_matching_processes \
+    github-runner '^/opt/actions-runner/bin/Runner.Listener run$'
+)
 if [[ "$shared_listener_count" -ne 1 ]]; then
   echo "Expected one permanent AGI runner listener; found $shared_listener_count." >&2
   exit 1
@@ -791,7 +813,11 @@ systemctl daemon-reload
 systemctl start "$SERVICE"
 sleep 3
 
-listener_count=$(pgrep -u "$RUNNER_USER" -f "^$INSTALL_DIR/bin/Runner.Listener run$" | wc -l)
+listener_count=$(
+  trap - ERR
+  count_matching_processes \
+    "$RUNNER_USER" "^$INSTALL_DIR/bin/Runner.Listener run$"
+)
 if [[ "$listener_count" -ne 1 ]]; then
   echo "Unexpected ephemeral runner listener count: $listener_count" >&2
   systemctl --no-pager --full status "$SERVICE" || true
