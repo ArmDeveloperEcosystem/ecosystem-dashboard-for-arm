@@ -30,9 +30,11 @@ Before dispatch, an organization administrator must verify:
    recovery listener, not a package-execution identity.
 4. No unrelated workload will use the CRB during preparation, execution, or
    cleanup.
-5. The approved non-root CRB operator can authenticate interactively for the
-   root-only preparation steps. Generic passwordless `sudo`, `install`, shell,
-   and service-management access are forbidden. After preparation, a CRB owner
+5. The approved non-root CRB operator is a member of `agi-runner-admins` and
+   can authenticate interactively for the root-only preparation steps. The
+   group may read and execute the root-owned reviewed checkout but cannot
+   modify it. Generic passwordless `sudo`, `install`, shell, and
+   service-management access are forbidden. After preparation, a CRB owner
    must install the exact digest-bound cleanup-attester rule described below;
    no other passwordless command is permitted.
 6. The trusted workstation has working `gh`, `git`, `jq`, `python3`, `ssh`, and
@@ -210,6 +212,9 @@ set -euo pipefail
 umask 077
 export REVIEWED_SHA='<validated-40-character-main-sha>'
 export SOURCE_DIR="/var/tmp/ecosystem-dashboard-$REVIEWED_SHA"
+export AGI_OPERATOR_GROUP=agi-runner-admins
+getent group "$AGI_OPERATOR_GROUP" >/dev/null
+id -nG | tr ' ' '\n' | grep -Fx "$AGI_OPERATOR_GROUP" >/dev/null
 test ! -e "$SOURCE_DIR"
 git clone --filter=blob:none --no-checkout \
   https://github.com/ArmDeveloperEcosystem/ecosystem-dashboard-for-arm.git \
@@ -219,7 +224,16 @@ git -C "$SOURCE_DIR" checkout --detach "$REVIEWED_SHA"
 test "$(git -C "$SOURCE_DIR" rev-parse 'HEAD^{commit}')" = "$REVIEWED_SHA"
 test -z "$(git -C "$SOURCE_DIR" \
   status --porcelain=v1 --untracked-files=all)"
-sudo chown -R root:root "$SOURCE_DIR"
+sudo chown -R root:"$AGI_OPERATOR_GROUP" "$SOURCE_DIR"
+sudo chmod -R u=rwX,g=rX,o= "$SOURCE_DIR"
+test "$(stat -c '%U:%G:%a' "$SOURCE_DIR")" = \
+  "root:$AGI_OPERATOR_GROUP:750"
+WRITABLE_PATH=$(find "$SOURCE_DIR" -xdev -perm /0022 -print -quit)
+test -z "$WRITABLE_PATH"
+test -x \
+  "$SOURCE_DIR/.github/runner/agi/lease-libkrun-registration-token.sh"
+test -r \
+  "$SOURCE_DIR/.github/runner/agi/stage-libkrun-registration-token.py"
 ```
 
 Back on the trusted workstation, stage the plan receipt at a randomly created
