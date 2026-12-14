@@ -303,6 +303,7 @@ host_identity_digest=${host_identity_digest%%[[:space:]]*}
   || fail "runner name does not match one-time identity"
 [[ "${RUNNER_OS:-}" == Linux ]] || fail "unexpected runner OS"
 [[ "${RUNNER_ARCH:-}" == ARM64 ]] || fail "unexpected runner architecture"
+# BEGIN_ADMISSION_RUNNER_METADATA_VALIDATOR
 ACTUAL_RUNNER_REGISTRATION_ID=$(/usr/bin/python3 - \
   "$RUNNER_METADATA" "$EXPECTED_RUNNER_NAME" <<'PY'
 import json
@@ -341,7 +342,7 @@ def no_duplicates(pairs):
     return result
 
 try:
-    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates)
+    payload = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=no_duplicates)
 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
     raise SystemExit("AGI runner admission denied: runner metadata is malformed") from error
 registration_id = payload.get("agentId")
@@ -358,6 +359,7 @@ if (after.st_dev, after.st_ino, after.st_size) != (
     raise SystemExit("AGI runner admission denied: runner metadata was replaced")
 print(registration_id)
 PY
+# END_ADMISSION_RUNNER_METADATA_VALIDATOR
 ) || fail "unable to bind the local runner registration"
 [[ "$ACTUAL_RUNNER_REGISTRATION_ID" == "$EXPECTED_RUNNER_REGISTRATION_ID" ]] \
   || fail "runner registration ID does not match preparation"

@@ -499,6 +499,7 @@ chmod 0600 \
   "$INSTALL_DIR/.credentials_rsaparams"
 chmod 0711 "$INSTALL_DIR"
 chmod 0750 "$INSTALL_DIR/_work"
+# BEGIN_PREPARE_RUNNER_METADATA_VALIDATOR
 RUNNER_REGISTRATION_ID=$(/usr/bin/python3 - \
   "$INSTALL_DIR/.runner" "$EPHEMERAL_NAME" "$ORGANIZATION_URL" <<'PY'
 import json
@@ -539,7 +540,7 @@ def closed_object(pairs):
     return result
 
 try:
-    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=closed_object)
+    payload = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=closed_object)
 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
     raise SystemExit("runner registration metadata is malformed") from error
 registration_id = payload.get("agentId")
@@ -558,6 +559,7 @@ if (after.st_dev, after.st_ino, after.st_size) != (
     raise SystemExit("runner registration metadata was replaced")
 print(registration_id)
 PY
+# END_PREPARE_RUNNER_METADATA_VALIDATOR
 )
 if [[ ! "$RUNNER_REGISTRATION_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
   echo "Unable to bind the one-job runner to its GitHub registration ID." >&2

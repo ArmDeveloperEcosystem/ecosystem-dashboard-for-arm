@@ -267,6 +267,7 @@ if [[ "${#claim_failures[@]}" -eq 0 ]] && ! validate_enrollment_receipt; then
 fi
 
 read_local_runner_registration_id() {
+# BEGIN_CLEANUP_RUNNER_METADATA_VALIDATOR
   /usr/bin/python3 - "$INSTALL_DIR/.runner" "${EXPECTED_RUNNER_NAME:-}" <<'PY'
 import json
 import os
@@ -306,7 +307,7 @@ def no_duplicates(pairs):
     return result
 
 try:
-    payload = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates)
+    payload = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=no_duplicates)
 except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
     raise SystemExit(1)
 registration_id = payload.get("agentId")
@@ -323,6 +324,7 @@ if (after.st_dev, after.st_ino, after.st_size) != (
     raise SystemExit(1)
 print(registration_id)
 PY
+# END_CLEANUP_RUNNER_METADATA_VALIDATOR
 }
 
 ACTUAL_RUNNER_REGISTRATION_ID=$(read_local_runner_registration_id) \

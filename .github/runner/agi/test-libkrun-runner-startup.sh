@@ -92,6 +92,14 @@ if grep -Eq 'listener_count=\$\(pgrep .+\| wc -l\)' "$PREPARE"; then
 fi
 grep -Fq 'EXPECTED_RUNNER_GROUP_ID=${10:-}' "$PREPARE"
 grep -Fq 'payload.get("agentId")' "$PREPARE" "$ADMISSION" "$CLEANUP"
+test "$(awk '
+  index($0, "raw.decode(\"utf-8-sig\")") { count++ }
+  END { print count + 0 }
+' "$PREPARE" "$ADMISSION" "$CLEANUP")" -eq 3
+if grep -Fq 'raw.decode("utf-8")' "$PREPARE" "$CLEANUP"; then
+  echo "Runner metadata readers must accept GitHub's optional UTF-8 BOM." >&2
+  exit 1
+fi
 grep -Fq 'install -m 0755 -o root -g root \' "$PREPARE"
 grep -Fq '"$SCRIPT_DIR/attest-agi-cleanup.sh" "$ATTESTER"' "$PREPARE"
 for reviewed_path in \
@@ -113,6 +121,93 @@ grep -Fq 'trap cleanup EXIT' "$TOKEN_LEASE"
 grep -Fq "trap 'exit 1' HUP INT TERM" "$TOKEN_LEASE"
 grep -Fq -- '--cleanup-lease --missing-ok' "$TOKEN_LEASE"
 grep -Fq 'Token promotion was not acknowledged within 180 seconds.' "$TOKEN_LEASE"
+
+RUNNER_METADATA_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-runner-metadata.XXXXXXXX")
+trap 'rm -rf "$RUNNER_METADATA_FIXTURE"' EXIT HUP INT TERM
+extract_metadata_validator() {
+  local source=$1 marker=$2 target=$3
+  awk -v marker="$marker" '
+    $0 == marker { section = 1; next }
+    section && $0 == "import json" { capture = 1 }
+    capture && $0 == "PY" { exit }
+    capture { print }
+  ' "$source" > "$target"
+  test -s "$target"
+}
+extract_metadata_validator "$PREPARE" \
+  '# BEGIN_PREPARE_RUNNER_METADATA_VALIDATOR' \
+  "$RUNNER_METADATA_FIXTURE/prepare.py"
+extract_metadata_validator "$ADMISSION" \
+  '# BEGIN_ADMISSION_RUNNER_METADATA_VALIDATOR' \
+  "$RUNNER_METADATA_FIXTURE/admission.py"
+extract_metadata_validator "$CLEANUP" \
+  '# BEGIN_CLEANUP_RUNNER_METADATA_VALIDATOR' \
+  "$RUNNER_METADATA_FIXTURE/cleanup.py"
+python3 - "$RUNNER_METADATA_FIXTURE" "$RUNNER_NAME" <<'PY'
+import json
+import pathlib
+import sys
+
+fixture = pathlib.Path(sys.argv[1])
+payload = {
+    "agentId": 2468,
+    "agentName": sys.argv[2],
+    "gitHubUrl": "https://github.com/ArmDeveloperEcosystem",
+    "workFolder": "_work",
+}
+encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+fixtures = {
+    "plain.runner": encoded,
+    "bom.runner": b"\xef\xbb\xbf" + encoded,
+    "double-bom.runner": b"\xef\xbb\xbf\xef\xbb\xbf" + encoded,
+    "duplicate.runner": b"\xef\xbb\xbf" + encoded.replace(
+        b'"agentId":2468', b'"agentId":2468,"agentId":2468', 1
+    ),
+    "invalid-utf8.runner": b"\xef\xbb\xbf\xff",
+}
+for name, field, value in (
+    ("boolean-id.runner", "agentId", True),
+    ("zero-id.runner", "agentId", 0),
+    ("wrong-name.runner", "agentName", "unexpected-runner"),
+    ("wrong-url.runner", "gitHubUrl", "https://github.com/untrusted"),
+    ("wrong-work.runner", "workFolder", "other"),
+):
+    changed = dict(payload)
+    changed[field] = value
+    fixtures[name] = json.dumps(changed, separators=(",", ":")).encode("utf-8")
+for name, raw in fixtures.items():
+    path = fixture / name
+    path.write_bytes(raw)
+    path.chmod(0o600)
+PY
+for validator in prepare admission cleanup; do
+  arguments=("$RUNNER_NAME")
+  if [[ "$validator" == prepare ]]; then
+    arguments+=(https://github.com/ArmDeveloperEcosystem)
+  fi
+  for valid in plain bom; do
+    test "$(python3 "$RUNNER_METADATA_FIXTURE/$validator.py" \
+      "$RUNNER_METADATA_FIXTURE/$valid.runner" "${arguments[@]}")" = 2468
+  done
+  for invalid in double-bom duplicate invalid-utf8 boolean-id zero-id wrong-name; do
+    if python3 "$RUNNER_METADATA_FIXTURE/$validator.py" \
+      "$RUNNER_METADATA_FIXTURE/$invalid.runner" "${arguments[@]}" \
+      >/dev/null 2>&1; then
+      echo "$validator accepted invalid runner metadata: $invalid" >&2
+      exit 1
+    fi
+  done
+done
+for invalid in wrong-url wrong-work; do
+  if python3 "$RUNNER_METADATA_FIXTURE/prepare.py" \
+    "$RUNNER_METADATA_FIXTURE/$invalid.runner" "$RUNNER_NAME" \
+    https://github.com/ArmDeveloperEcosystem >/dev/null 2>&1; then
+    echo "Preparation accepted invalid runner metadata: $invalid" >&2
+    exit 1
+  fi
+done
+rm -rf "$RUNNER_METADATA_FIXTURE"
+trap - EXIT HUP INT TERM
 
 if grep -Fq 'source "$ADMISSION_CONFIG"' "$ADMISSION" "$CLEANUP"; then
   echo "Root admission state must be parsed as data, never sourced as shell." >&2
