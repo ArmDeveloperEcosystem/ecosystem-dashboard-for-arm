@@ -116,7 +116,13 @@ test -r "$AGI_KNOWN_HOSTS_FILE"
 ssh-keygen -F 10.118.46.33 -f "$AGI_KNOWN_HOSTS_FILE" >/dev/null
 ssh -o BatchMode=yes -o IdentitiesOnly=yes \
   -o UserKnownHostsFile="$AGI_KNOWN_HOSTS_FILE" \
-  -o StrictHostKeyChecking=yes "$AGI_HOST" true
+  -o StrictHostKeyChecking=yes "$AGI_HOST" 'bash -se' <<'CHECK_POLICY'
+set -uo pipefail
+operator=$(id -un)
+[[ "$operator" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$operator" != root ]]
+printf '%s ALL=(root) NOPASSWD: sha256:%064d %s\n' "$operator" 0 \
+  /usr/local/libexec/agi-libkrun-cleanup-attester | /usr/sbin/visudo -cf -
+CHECK_POLICY
 
 REVIEWED_SHA=$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)
 [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -128,6 +134,10 @@ gh workflow run agi-cohort-dispatch.yml \
 
 Replace `github-runner-operator` only with the approved non-root CRB account.
 Never establish host trust from an unverified `ssh-keyscan` result.
+This syntax probe sends a placeholder digest to the active validator on stdin.
+It installs nothing. If rejected (for example by Ubuntu 26.04's sudo-rs),
+stop before dispatch and ask the CRB owner for a digest-capable configuration.
+Do not switch providers, drop the checksum, or install the probe rule.
 
 Open the newly created run, confirm it is the only new dispatch for the SHA,
 and record its numeric ID. Then bind that ID back to GitHub's immutable run
@@ -501,14 +511,18 @@ ssh -o BatchMode=yes -o IdentitiesOnly=yes \
 ```
 
 In the CRB-administrator shell, install one digest-bound sudoers rule for the
-reviewed attester. This is the only passwordless command permitted to the
-operator, and the command validates a closed argument contract itself:
+reviewed attester. Replace the operator placeholder with the same approved
+non-root login used in `AGI_HOST`, not the administrator's login.
 
 ```bash
 export ATTESTER=/usr/local/libexec/agi-libkrun-cleanup-attester
 export ATTESTER_SUDOERS=/etc/sudoers.d/agi-libkrun-cleanup-attester
-export OPERATOR_USER=$(id -un)
+export OPERATOR_USER='<approved-operator-login>'
 [[ "$OPERATOR_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]
+test "$(id -u "$OPERATOR_USER")" -gt 0
+id -nG "$OPERATOR_USER" | tr ' ' '\n' | grep -Fx agi-runner-admins >/dev/null
+test ! -e "$ATTESTER_SUDOERS"
+test ! -L "$ATTESTER_SUDOERS"
 export SOURCE_ATTESTER=\
 "$SOURCE_DIR/.github/runner/agi/attest-agi-cleanup.sh"
 test -f "$SOURCE_ATTESTER" && test -f "$ATTESTER"
@@ -527,18 +541,32 @@ sudo install -m 0440 -o root -g root -- \
   "$SUDOERS_CANDIDATE" "$ATTESTER_SUDOERS"
 rm -f -- "$SUDOERS_CANDIDATE"
 trap - EXIT HUP INT TERM
-sudo visudo -cf "$ATTESTER_SUDOERS"
+sudo visudo -c
+```
+
+From the trusted workstation, verify actual execution in a fresh operator
+session without cached credentials. This probe does not create or retire evidence:
+
+```bash
+ssh -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o UserKnownHostsFile="$AGI_KNOWN_HOSTS_FILE" \
+  -o StrictHostKeyChecking=yes "$AGI_HOST" 'bash -se' <<'CHECK_ATTESTER'
+ATTESTER=/usr/local/libexec/agi-libkrun-cleanup-attester
 sudo -n -l "$ATTESTER" >/dev/null
-if sudo -n true >/dev/null 2>&1; then
+check=$(sudo -kn "$ATTESTER" --check-installation)
+test "$check" = cleanup_attester_installation=verified
+if sudo -kn true >/dev/null 2>&1; then
   echo "Generic passwordless sudo is forbidden for the AGI operator." >&2
   exit 1
 fi
+CHECK_ATTESTER
 ```
 
 Only after the preparation receipt and sudoers rule validate, confirm the exact
 run-bound runner appears once in the protected group and ask the independent
-reviewer to approve the `agi-runner-pilot` deployment. Remove the root-owned
-plan receipt after its local and preparation receipts are preserved:
+reviewer to approve the `agi-runner-pilot` deployment. In the CRB-administrator
+shell, remove the root-owned plan receipt after its local and preparation
+receipts are preserved:
 
 ```bash
 sudo rm -f -- /run/agi-libkrun-plan-receipt.json

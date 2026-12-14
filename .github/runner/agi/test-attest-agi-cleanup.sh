@@ -360,6 +360,27 @@ write_cmdline() {
   printf '%s\0' "$@" > "$PROC_ROOT/$pid/cmdline"
 }
 
+# Exercise the same Bash source name that a digest-bound sudo command receives.
+check_script_source() (
+  local candidate=$1
+  ATTEST_INSTALLED_PATH=$FIXTURE/installed
+  # shellcheck disable=SC1090
+  source "$candidate"
+  assert_trusted_script
+)
+cp "$ATTESTER" "$FIXTURE/installed"
+chmod 0755 "$FIXTURE/installed"
+check_script_source "$FIXTURE/installed"
+ln -s "$FIXTURE/installed" "$FIXTURE/alias"
+expect_failure symlink-source check_script_source "$FIXTURE/alias"
+if [[ -d /proc/self/fd ]]; then
+  check_script_source /proc/self/fd/5 5< "$FIXTURE/installed"
+  check_script_source /dev/fd/5 5< "$FIXTURE/installed"
+  expect_failure unrelated-descriptor check_script_source /proc/self/fd/5 5< "$ATTESTER"
+  chmod 0775 "$FIXTURE/installed"
+  expect_failure writable-descriptor check_script_source /proc/self/fd/5 5< "$FIXTURE/installed"
+fi
+
 write_source_certificate
 OUTPUT_ONE=$OUTPUT_PARENT/cleanup-one.json
 run_attester "$OUTPUT_ONE" >/dev/null

@@ -163,16 +163,16 @@ assert_command_backend() {
 }
 
 assert_trusted_script() {
-  local source_path owner mode sudo_uid
-  source_path=${BASH_SOURCE[0]}
-  [[ -f "$source_path" && ! -L "$source_path" ]] \
-    || die "attestation command must be a regular, non-symlink file"
-  owner=$($ATTEST_STAT -c %u "$source_path") || die "unable to inspect command owner"
-  mode=$($ATTEST_STAT -c %a "$source_path") || die "unable to inspect command mode"
-  sudo_uid=${SUDO_UID:-}
-  [[ "$owner" == 0 || ( "$sudo_uid" =~ ^[0-9]+$ && "$owner" == "$sudo_uid" ) ]] \
-    || die "attestation command is not root/operator-owned"
-  (( (8#$mode & 0022) == 0 )) || die "attestation command is writable by an untrusted identity"
+  local source_path=${BASH_SOURCE[0]}
+  [[ -f "$ATTEST_INSTALLED_PATH" && ! -L "$ATTEST_INSTALLED_PATH" \
+    && "$("$ATTEST_STAT" -c '%u:%a' "$ATTEST_INSTALLED_PATH")" == "$ATTEST_TRUSTED_UID:755" ]] \
+    || die "installed attester must be a trusted regular file with mode 0755"
+  # sudo's digest_only mode can pass the checked file descriptor to Bash.
+  if [[ "$source_path" != "$ATTEST_INSTALLED_PATH" ]]; then
+    [[ "$source_path" =~ ^/(proc/self|dev)/fd/[0-9]+$ \
+      && "$source_path" -ef "$ATTEST_INSTALLED_PATH" ]] \
+      || die "attester source does not match the installed command"
+  fi
 }
 
 assert_output_parent() {
@@ -762,7 +762,9 @@ production_main() {
   readonly ATTEST_FD_ROOT=/proc/$$/fd
   assert_trusted_script
   assert_command_backend
-  if [[ "${1:-}" == --retire-output ]]; then
+  if [[ "$#" -eq 1 && "$1" == --check-installation ]]; then
+    printf 'cleanup_attester_installation=verified\n'
+  elif [[ "${1:-}" == --retire-output ]]; then
     retire_attestation "$@"
   else
     attest_cleanup "$@"

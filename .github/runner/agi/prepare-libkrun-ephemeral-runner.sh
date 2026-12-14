@@ -205,6 +205,14 @@ for reviewed_path in "${reviewed_paths[@]}"; do
 done
 bash "$SCRIPT_DIR/test-libkrun-runner-startup.sh"
 
+# Check the active parser before stopping the shared listener or registering.
+attester_digest=$(sha256sum "$SCRIPT_DIR/attest-agi-cleanup.sh")
+if ! printf 'agi-probe ALL=(root) NOPASSWD: sha256:%s %s\n' \
+  "${attester_digest%%[[:space:]]*}" "$ATTESTER" | /usr/sbin/visudo -cf - >/dev/null; then
+  echo "Active visudo rejected the digest-bound cleanup rule; contact the CRB owner." >&2
+  exit 1
+fi
+
 read_host_identity_digest() {
   local machine_id boot_id digest
   [[ -f "$MACHINE_ID_FILE" && ! -L "$MACHINE_ID_FILE" && -r "$MACHINE_ID_FILE" ]] \
