@@ -26,7 +26,8 @@ MANIFEST_DIGEST = "3" * 64
 CLEANUP_DIGEST = "4" * 64
 RUN_ID = "48668779269"
 RUN_ATTEMPT = "2"
-RUNNER_IDENTITY = f"agi-libkrun-{SHA}"
+RUNNER_NAME = "agi-libkrun-v1-66af5c963a5271f3cff523aa785bc8bbc83e9c2d007eee7f"
+RUNNER_LABEL = f"agi-libkrun-{SHA}-r{RUN_ID}-a{RUN_ATTEMPT}"
 STARTED_AT = "2026-12-11T08:04:03Z"
 COMPLETED_AT = "2026-12-11T08:06:00Z"
 
@@ -85,8 +86,8 @@ def trusted_arguments() -> dict[str, object]:
         "run_id": RUN_ID,
         "run_attempt": RUN_ATTEMPT,
         "job_name": "test-libkrun",
-        "runner_name": RUNNER_IDENTITY,
-        "runner_label": RUNNER_IDENTITY,
+        "runner_name": RUNNER_NAME,
+        "runner_label": RUNNER_LABEL,
         "workflow_digest": WORKFLOW_DIGEST,
         "test_scope_digest": TEST_SCOPE_DIGEST,
         "manifest_digest": MANIFEST_DIGEST,
@@ -150,7 +151,8 @@ class AgiEmitEvidenceTests(unittest.TestCase):
         )
         result, attestation = emitter.comparator.validate_agi_input(first)
         self.assertEqual("libkrun", result["package_slug"])
-        self.assertEqual(RUNNER_IDENTITY, attestation["runner"]["name"])
+        self.assertEqual(RUNNER_NAME, attestation["runner"]["name"])
+        self.assertEqual(RUNNER_LABEL, attestation["runner"]["label"])
         self.assertFalse(attestation["publishable"])
         self.assertNotIn("started_at", first)
         self.assertEqual(COMPLETED_AT, result["timestamp"])
@@ -260,7 +262,8 @@ class AgiEmitEvidenceTests(unittest.TestCase):
 
     def test_attestation_fingerprints_are_fail_closed(self) -> None:
         cases = {
-            "runner_label": "other-runner",
+            "runner_name": "agi-libkrun-v1-" + "a" * 48,
+            "runner_label": f"agi-libkrun-{'a' * 40}-r{RUN_ID}-a{RUN_ATTEMPT}",
             "os_version_id": "24.04",
             "kernel_architecture": "x86_64",
             "cpu_architecture": "x86_64",

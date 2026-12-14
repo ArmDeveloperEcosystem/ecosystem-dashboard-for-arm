@@ -45,10 +45,6 @@ DARWIN_RENAME_EXCL = 0x00000004
 
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _SHA_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
-_RUNNER_RE = re.compile(
-    r"\Aagi-libkrun-([0-9a-f]{40})-r([1-9][0-9]{0,19})-a([1-9][0-9]{0,5})\Z",
-    re.ASCII,
-)
 _BASENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z", re.ASCII)
 _CHECKSUM_RE = re.compile(
     rb"\A([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._-]{0,254})\n\Z",
@@ -65,6 +61,7 @@ _PLAN_KEYS = frozenset(
         "reviewed_commit_sha",
         "cohort_id",
         "runner_group",
+        "runner_name",
         "runner_label",
         "expected_os_delta_reason",
         "ubuntu_job_name",
@@ -357,6 +354,7 @@ def _validate_lane_window(value: object, label: str) -> dict[str, Any]:
 def _validate_host_facts(
     payload: object,
     *,
+    runner_name: str,
     runner_label: str,
     agi_window: Mapping[str, Any],
     expected_os_delta_reason: str,
@@ -386,7 +384,7 @@ def _validate_host_facts(
         raise FinalizationError(
             "AGI host facts do not match the independently approved OS delta"
         )
-    if runner != {"name": runner_label, "label": runner_label, "ephemeral": True}:
+    if runner != {"name": runner_name, "label": runner_label, "ephemeral": True}:
         raise FinalizationError("AGI host facts use the wrong runner identity")
     if facts["started_at"] != agi_window["started_at"] or facts["completed_at"] != agi_window["completed_at"]:
         raise FinalizationError("AGI host facts do not match the trusted evidence window")
@@ -428,16 +426,29 @@ def _validate_bundle(
         expected_repository_sha, "trusted repository SHA", sha1=True
     ):
         raise FinalizationError("bundle repository SHA does not match the trusted plan")
+    runner_name = _text(plan["runner_name"], "bundle runner name", maximum=64)
     runner_label = _text(plan["runner_label"], "bundle runner label", maximum=200)
     if plan["runner_group"] != "ecosystem-dashboard-agi":
         raise FinalizationError("bundle runner group is outside the protected boundary")
-    match = _RUNNER_RE.fullmatch(runner_label)
-    if (
-        match is None
-        or match.group(1) != repository_sha
-        or match.group(2) != run_id
-        or match.group(3) != run_attempt
-    ):
+    expected_runner_name = _contract(
+        comparator.derive_runner_name,
+        TRUSTED_REPOSITORY,
+        repository_sha,
+        run_id,
+        run_attempt,
+    )
+    expected_runner_label = _contract(
+        comparator.derive_runner_label,
+        TRUSTED_REPOSITORY,
+        repository_sha,
+        run_id,
+        run_attempt,
+    )
+    if runner_name != expected_runner_name:
+        raise FinalizationError(
+            "bundle runner name does not bind the reviewed SHA, run and attempt"
+        )
+    if runner_label != expected_runner_label:
         raise FinalizationError(
             "bundle runner label does not bind the reviewed SHA, run and attempt"
         )
@@ -447,6 +458,7 @@ def _validate_bundle(
         "repository_sha": repository_sha,
         "cohort_id": _text(plan["cohort_id"], "bundle cohort ID", maximum=200),
         "runner_group": "ecosystem-dashboard-agi",
+        "runner_name": runner_name,
         "runner_label": runner_label,
         "expected_os_delta_reason": _text(
             plan["expected_os_delta_reason"],
@@ -489,6 +501,7 @@ def _validate_bundle(
         )
     host_facts = _validate_host_facts(
         inputs["agi_host_facts"],
+        runner_name=runner_name,
         runner_label=runner_label,
         agi_window=agi_window,
         expected_os_delta_reason=plan_values["expected_os_delta_reason"],
@@ -554,7 +567,7 @@ def _validate_cleanup(
         "repository_sha": plan["repository_sha"],
         "run_id": bundle["run_id"],
         "run_attempt": bundle["run_attempt"],
-        "runner_name": plan["runner_label"],
+        "runner_name": plan["runner_name"],
         "runner_label": plan["runner_label"],
         "runner_registration_id": trusted_registration_id,
         "runner_group_name": "ecosystem-dashboard-agi",
@@ -980,7 +993,7 @@ def finalize_evidence(
         run_id=bundle["run_id"],
         run_attempt=bundle["run_attempt"],
         job_name=plan["agi_job_name"],
-        runner_name=plan["runner_label"],
+        runner_name=plan["runner_name"],
         runner_label=plan["runner_label"],
         workflow_digest=plan["agi_workflow_digest"],
         test_scope_digest=plan["test_scope_digest"],
@@ -1018,7 +1031,8 @@ def finalize_evidence(
         expected_agi_workflow_digest=plan["agi_workflow_digest"],
         expected_test_scope_digest=plan["test_scope_digest"],
         expected_cohort_manifest_digest=plan["manifest_digest"],
-        expected_runner_identity=plan["runner_label"],
+        expected_runner_name=plan["runner_name"],
+        expected_runner_label=plan["runner_label"],
         expected_ubuntu_run_id=bundle["run_id"],
         expected_ubuntu_run_attempt=bundle["run_attempt"],
         expected_ubuntu_job_name=plan["ubuntu_job_name"],
@@ -1040,6 +1054,8 @@ def finalize_evidence(
         "publishable": False,
         "run": {"id": bundle["run_id"], "attempt": bundle["run_attempt"]},
         "repository_sha": plan["repository_sha"],
+        "runner_name": plan["runner_name"],
+        "runner_label": plan["runner_label"],
         "runner_group": plan["runner_group"],
         "runner_group_id": _decimal(
             expected_runner_group_id, "trusted runner group ID"

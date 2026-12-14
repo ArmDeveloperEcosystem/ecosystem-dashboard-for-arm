@@ -80,9 +80,16 @@ done < "$CONFIG"
 [[ "$EXPECTED_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
   || fail "configured repository is invalid"
 [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]] || fail "configured SHA is invalid"
-[[ "$EXPECTED_RUNNER_NAME" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
-  && "$EXPECTED_RUNNER_LABEL" == "$EXPECTED_RUNNER_NAME" \
-  && "$EXPECTED_RUNNER_NAME" == "agi-libkrun-$EXPECTED_SHA-r$EXPECTED_RUN_ID-a$EXPECTED_RUN_ATTEMPT" \
+runner_name_digest=$(printf \
+  'arm-dashboard-agi-runner-name-v1\0%s\0%s\0%s\0%s' \
+  "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" "$EXPECTED_RUN_ID" \
+  "$EXPECTED_RUN_ATTEMPT" | /usr/bin/sha256sum)
+runner_name_digest=${runner_name_digest%%[[:space:]]*}
+derived_runner_name="agi-libkrun-v1-${runner_name_digest:0:48}"
+[[ "$EXPECTED_RUNNER_NAME" =~ ^agi-libkrun-v1-[a-f0-9]{48}$ \
+  && "$EXPECTED_RUNNER_NAME" == "$derived_runner_name" \
+  && "$EXPECTED_RUNNER_LABEL" =~ ^agi-libkrun-[a-f0-9]{40}-r[1-9][0-9]{0,19}-a[1-9][0-9]{0,5}$ \
+  && "$EXPECTED_RUNNER_LABEL" == "agi-libkrun-$EXPECTED_SHA-r$EXPECTED_RUN_ID-a$EXPECTED_RUN_ATTEMPT" \
   && "$EXPECTED_RUNNER_REGISTRATION_ID" =~ ^[1-9][0-9]{0,19}$ ]] \
   || fail "configured runner identity is invalid"
 [[ "$EXPECTED_RUNNER_GROUP_NAME" == ecosystem-dashboard-agi \
@@ -98,7 +105,7 @@ for digest in \
   "$EXPECTED_ENROLLMENT_RECEIPT_SHA256"; do
   [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || fail "configured digest is invalid"
 done
-RUN_EVIDENCE_DIRECTORY="/var/lib/agi-libkrun-evidence/$EXPECTED_RUNNER_NAME-$EXPECTED_RUNNER_REGISTRATION_ID"
+RUN_EVIDENCE_DIRECTORY="/var/lib/agi-libkrun-evidence/$EXPECTED_RUNNER_LABEL-$EXPECTED_RUNNER_REGISTRATION_ID"
 [[ "$EXPECTED_EVIDENCE_DIRECTORY" == "$RUN_EVIDENCE_DIRECTORY" \
   && "$EXPECTED_ENROLLMENT_RECEIPT" == "$RUN_EVIDENCE_DIRECTORY/enrollment-receipt.json" \
   && "$EXPECTED_CLEANUP_CERTIFICATE" == "$RUN_EVIDENCE_DIRECTORY/root-cleanup.txt" \
@@ -109,6 +116,7 @@ RUN_EVIDENCE_DIRECTORY="/var/lib/agi-libkrun-evidence/$EXPECTED_RUNNER_NAME-$EXP
   "$EXPECTED_ENROLLMENT_RECEIPT" "$EXPECTED_ENROLLMENT_RECEIPT_SHA256" \
   "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" "$EXPECTED_WORKFLOW_REF" \
   "$EXPECTED_REF" "$EXPECTED_EVENT" "$EXPECTED_JOB" "$EXPECTED_RUNNER_NAME" \
+  "$EXPECTED_RUNNER_LABEL" \
   "$EXPECTED_RUNNER_REGISTRATION_ID" "$EXPECTED_RUNNER_GROUP_NAME" \
   "$EXPECTED_RUNNER_GROUP_ID" "$EXPECTED_RUN_ID" "$EXPECTED_RUN_ATTEMPT" \
   "$EXPECTED_PLAN_DIGEST" "$EXPECTED_MANIFEST_DIGEST" "$EXPECTED_WORKFLOW_DIGEST" \
@@ -131,6 +139,7 @@ import sys
     event_name,
     job_name,
     runner_name,
+    runner_label,
     registration_id,
     runner_group_name,
     runner_group_id,
@@ -229,7 +238,7 @@ expected = {
     "run_id": run_id,
     "runner_group_id": runner_group_id,
     "runner_group_name": runner_group_name,
-    "runner_label": runner_name,
+    "runner_label": runner_label,
     "runner_name": runner_name,
     "runner_registration_id": registration_id,
     "schema": "arm-dashboard-agi-enrollment",

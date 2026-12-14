@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import re
 import unittest
 from pathlib import Path
@@ -18,6 +19,10 @@ LEGACY_AGI_PILOT_PATH = ROOT / ".github/workflows/agi-libkrun-pilot.yml"
 CHECKOUT_SHA = "d23441a48e516b6c34aea4fa41551a30e30af803"
 UPLOAD_ARTIFACT_SHA = "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
 UPSTREAM = "ArmDeveloperEcosystem/ecosystem-dashboard-for-arm"
+RUNNER_NAME_RE = re.compile(r"agi-libkrun-v1-[0-9a-f]{48}")
+RUNNER_LABEL_RE = re.compile(
+    r"agi-libkrun-[0-9a-f]{40}-r[1-9][0-9]*-a[1-9][0-9]*"
+)
 RESULT_KEYS = {
     "contract_version",
     "package_slug",
@@ -51,6 +56,20 @@ RESULT_KEYS = {
 
 class WorkflowContractError(ValueError):
     pass
+
+
+def derive_runner_name(repository: str, sha: str, run_id: str, attempt: str) -> str:
+    material = (
+        b"arm-dashboard-agi-runner-name-v1\0"
+        + repository.encode("ascii")
+        + b"\0"
+        + sha.encode("ascii")
+        + b"\0"
+        + run_id.encode("ascii")
+        + b"\0"
+        + attempt.encode("ascii")
+    )
+    return "agi-libkrun-v1-" + hashlib.sha256(material).hexdigest()[:48]
 
 
 class _StringKeyLoader(yaml.SafeLoader):
@@ -355,8 +374,12 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
         'dispatch["agi_workflow"]["sha256"]',
         'dispatch["test_scope_sha256"]',
         '"runner_group": "ecosystem-dashboard-agi"',
-        '+ os.environ["GITHUB_RUN_ID"]',
-        '+ os.environ["GITHUB_RUN_ATTEMPT"]',
+        'b"arm-dashboard-agi-runner-name-v1\\0"',
+        '"runner_name": runner_name',
+        '"runner_name": r"agi-libkrun-v1-[0-9a-f]{48}"',
+        'len(values["runner_name"]) > 64',
+        'run_id = os.environ["GITHUB_RUN_ID"]',
+        'run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]',
         'r"agi-libkrun-[0-9a-f]{40}-r[1-9][0-9]*-a[1-9][0-9]*"',
         "dispatch plan lane schema changed after provenance",
     )
@@ -370,6 +393,7 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
     for name in (
         "reviewed_commit_sha",
         "runner_group",
+        "runner_name",
         "runner_label",
         "ubuntu_workflow_sha256",
         "agi_workflow_sha256",
@@ -432,8 +456,8 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
     if ubuntu.get("with", {}).get("test_scope_digest") != expected_scope or \
             agi.get("with", {}).get("test_scope_digest") != expected_scope:
         raise WorkflowContractError("Ubuntu and AGI do not share one test-scope digest")
-    if "runner_label" in agi.get("with", {}):
-        raise WorkflowContractError("callers must not select the AGI runner label")
+    if {"runner_name", "runner_label"} & set(agi.get("with", {})):
+        raise WorkflowContractError("callers must not select the AGI runner identity")
     if set(agi.get("needs", [])) != {"plan", "ubuntu-reference"}:
         raise WorkflowContractError("AGI must queue only after planning and Ubuntu")
     for binding in (
@@ -459,6 +483,7 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
         "AGI_PLAN_DIGEST": "${{ needs.agi-validation.outputs.plan_digest }}",
         "AGI_RUN_ID": "${{ needs.agi-validation.outputs.run_id }}",
         "AGI_RUN_ATTEMPT": "${{ needs.agi-validation.outputs.run_attempt }}",
+        "AGI_RUNNER_NAME": "${{ needs.agi-validation.outputs.runner_name }}",
         "AGI_RUNNER_LABEL": "${{ needs.agi-validation.outputs.runner_label }}",
         "AGI_RAW_RESULT_SHA256": (
             "${{ needs.agi-validation.outputs.raw_result_sha256 }}"
@@ -470,6 +495,7 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
             "${{ needs.ubuntu-reference.outputs.raw_result_sha256 }}"
         ),
         "PLANNED_RUNNER_GROUP": "${{ needs.plan.outputs.runner_group }}",
+        "PLANNED_RUNNER_NAME": "${{ needs.plan.outputs.runner_name }}",
         "AGI_EXPECTED_OS_DELTA_REASON": (
             "${{ needs.agi-validation.outputs.expected_os_delta_reason }}"
         ),
@@ -494,6 +520,7 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
         'test "$AGI_PLAN_DIGEST" = "$PLANNED_PLAN_DIGEST"',
         'test "$AGI_RUN_ID" = "$GITHUB_RUN_ID"',
         'test "$AGI_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"',
+        'test "$AGI_RUNNER_NAME" = "$PLANNED_RUNNER_NAME"',
         'test "$AGI_RUNNER_LABEL" = "$PLANNED_RUNNER_LABEL"',
         'test "$UBUNTU_RUN_ID" = "$GITHUB_RUN_ID"',
         'test "$UBUNTU_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"',
@@ -508,6 +535,8 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
         "statuses != expected_statuses",
         'set(host_wrapper) != {"schema", "version", "facts"}',
         'facts["runner"] != {',
+        '"name": expected_runner_name',
+        '"label": expected_runner_label',
         'facts["started_at"] != os.environ["AGI_STARTED_AT"]',
         'agi_result["timestamp"] != facts["completed_at"]',
         'observed_host_digest != os.environ["AGI_HOST_FACTS_SHA256"]',
@@ -528,6 +557,8 @@ def validate_dispatch(workflow: dict[str, Any], raw: str) -> None:
         '"manifest_sha256"',
         '"plan_sha256"',
         '"runner_group": os.environ["PLANNED_RUNNER_GROUP"]',
+        '"runner_name": os.environ["PLANNED_RUNNER_NAME"]',
+        '"runner_label": os.environ["PLANNED_RUNNER_LABEL"]',
         '"evidence_window"',
         "comparison-input bundle schema is not closed",
         "bundle_digest = hashlib.sha256(bundle_bytes).hexdigest()",
@@ -622,6 +653,7 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
         "manifest_digest",
         "plan_digest",
         "cohort_id",
+        "runner_name",
         "runner_label",
         "expected_os_delta_reason",
         "publishable",
@@ -638,6 +670,7 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
         "manifest_digest": "${{ jobs.test-libkrun.outputs.manifest_digest }}",
         "plan_digest": "${{ jobs.test-libkrun.outputs.plan_digest }}",
         "cohort_id": "${{ jobs.test-libkrun.outputs.cohort_id }}",
+        "runner_name": "${{ jobs.test-libkrun.outputs.runner_name }}",
         "runner_label": "${{ jobs.test-libkrun.outputs.runner_label }}",
         "expected_os_delta_reason": (
             "${{ jobs.test-libkrun.outputs.expected_os_delta_reason }}"
@@ -692,6 +725,7 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
         "manifest_digest",
         "plan_digest",
         "cohort_id",
+        "runner_name",
         "runner_label",
         "expected_os_delta_reason",
     ):
@@ -701,6 +735,7 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
         "manifest_digest": "${{ steps.trust.outputs.manifest_digest }}",
         "plan_digest": "${{ steps.trust.outputs.plan_digest }}",
         "cohort_id": "${{ steps.trust.outputs.cohort_id }}",
+        "runner_name": "${{ steps.trust.outputs.runner_name }}",
         "runner_label": "${{ steps.trust.outputs.runner_label }}",
         "expected_os_delta_reason": (
             "${{ steps.trust.outputs.expected_os_delta_reason }}"
@@ -754,6 +789,13 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
         '["lscpu"]',
         'required("RUNNER_NAME")',
         'required("DERIVED_RUNNER_LABEL")',
+        'required("GITHUB_REPOSITORY")',
+        'required("TRUSTED_REPOSITORY_SHA")',
+        'required("GITHUB_RUN_ID")',
+        'required("GITHUB_RUN_ATTEMPT")',
+        'b"arm-dashboard-agi-runner-name-v1\\0"',
+        'runner_name != expected_runner_name',
+        'runner_label != expected_runner_label',
         'required("EXPECTED_OS_DELTA_REASON")',
         '"schema": "arm-dashboard-agi-host-facts"',
         '"infrastructure_status": "passed"',
@@ -764,6 +806,21 @@ def validate_agi(workflow: dict[str, Any], raw: str) -> None:
     )
     if any(fragment not in host_run for fragment in required_host_fragments):
         raise WorkflowContractError("AGI trusted host-facts contract is incomplete")
+    forbidden_identity_assumptions = (
+        'test "$RUNNER_NAME" = "$DERIVED_RUNNER_LABEL"',
+        "runner_name != runner_label",
+        "runner_name == runner_label",
+        '"name": expected_runner,\n              "label": expected_runner',
+    )
+    if any(fragment in raw for fragment in forbidden_identity_assumptions):
+        raise WorkflowContractError("AGI runner name and label must remain distinct")
+    if raw.count('b"arm-dashboard-agi-runner-name-v1\\0"') < 3 or \
+            raw.count('hashlib.sha256(material).hexdigest()[:48]') < 3 or \
+            raw.count('test "$RUNNER_NAME" = "$expected_runner_name"') < 2 or \
+            raw.count('test "$DERIVED_RUNNER_LABEL" = "$expected_runner_label"') < 2:
+        raise WorkflowContractError(
+            "AGI workflow does not independently recompute both runner identities"
+        )
     assert_pinned_actions(workflow)
 
 
@@ -780,6 +837,27 @@ class AgiCohortDispatchWorkflowTests(unittest.TestCase):
         validate_dispatch(self.dispatch, self.dispatch_raw)
         validate_hosted(self.hosted, self.hosted_raw)
         validate_agi(self.agi, self.agi_raw)
+
+    def test_runner_name_is_fixed_width_for_maximum_run_identity(self) -> None:
+        sha = "f" * 40
+        maximum = str((1 << 64) - 1)
+        runner_name = derive_runner_name(UPSTREAM, sha, maximum, maximum)
+        runner_label = f"agi-libkrun-{sha}-r{maximum}-a{maximum}"
+
+        self.assertEqual(len(runner_name), 63)
+        self.assertLessEqual(len(runner_name), 64)
+        self.assertIsNotNone(RUNNER_NAME_RE.fullmatch(runner_name))
+        self.assertIsNotNone(RUNNER_LABEL_RE.fullmatch(runner_label))
+        self.assertGreater(len(runner_label), 64)
+        self.assertNotEqual(runner_name, runner_label)
+        self.assertEqual(
+            runner_name,
+            derive_runner_name(UPSTREAM, sha, maximum, maximum),
+        )
+        self.assertNotEqual(
+            runner_name,
+            derive_runner_name(UPSTREAM, sha, maximum, str((1 << 64) - 2)),
+        )
 
     def test_superseded_fail_open_pilot_is_retired(self) -> None:
         self.assertFalse(LEGACY_AGI_PILOT_PATH.exists())
@@ -835,6 +913,12 @@ class AgiCohortDispatchWorkflowTests(unittest.TestCase):
     def test_caller_supplied_runner_label_is_rejected(self) -> None:
         altered = copy.deepcopy(self.dispatch)
         altered["jobs"]["agi-validation"]["with"]["runner_label"] = "self-hosted"
+        with self.assertRaisesRegex(WorkflowContractError, "must not select"):
+            validate_dispatch(altered, self.dispatch_raw)
+
+    def test_caller_supplied_runner_name_is_rejected(self) -> None:
+        altered = copy.deepcopy(self.dispatch)
+        altered["jobs"]["agi-validation"]["with"]["runner_name"] = "self-hosted"
         with self.assertRaisesRegex(WorkflowContractError, "must not select"):
             validate_dispatch(altered, self.dispatch_raw)
 
