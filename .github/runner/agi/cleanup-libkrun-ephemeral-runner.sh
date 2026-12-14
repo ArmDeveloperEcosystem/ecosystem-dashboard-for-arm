@@ -586,11 +586,11 @@ if [[ ! -f "$ATTESTER" || -L "$ATTESTER" \
   || ! -d "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" \
   || "$(stat -c '%U:%G:%a' "$EVIDENCE_ROOT")" != root:root:711 \
   || ! -d "$EXPECTED_EVIDENCE_DIRECTORY" || -L "$EXPECTED_EVIDENCE_DIRECTORY" \
-  || "$(stat -c '%U:%a' "$EXPECTED_EVIDENCE_DIRECTORY")" != 0:710 \
+  || "$(stat -c '%u:%a' "$EXPECTED_EVIDENCE_DIRECTORY")" != 0:710 \
   || ! -f "$EXPECTED_ENROLLMENT_RECEIPT" || -L "$EXPECTED_ENROLLMENT_RECEIPT" \
-  || "$(stat -c '%U:%a' "$EXPECTED_ENROLLMENT_RECEIPT")" != 0:444 \
+  || "$(stat -c '%u:%a' "$EXPECTED_ENROLLMENT_RECEIPT")" != 0:444 \
   || ! -f "$EXPECTED_CLEANUP_CERTIFICATE" || -L "$EXPECTED_CLEANUP_CERTIFICATE" \
-  || "$(stat -c '%U:%a' "$EXPECTED_CLEANUP_CERTIFICATE")" != 0:444 ]]; then
+  || "$(stat -c '%u:%a' "$EXPECTED_CLEANUP_CERTIFICATE")" != 0:444 ]]; then
   echo "The reviewed cleanup attester is not available for finalization." >&2
   exit 1
 fi

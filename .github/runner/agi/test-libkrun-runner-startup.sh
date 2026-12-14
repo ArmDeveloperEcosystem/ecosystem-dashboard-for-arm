@@ -326,6 +326,52 @@ grep -Fq 'schema=arm-dashboard-agi-root-cleanup' "$CLEANUP"
 grep -Fq 'ipc_cleanup=verified' "$CLEANUP"
 grep -Fq 'permanent_restart=requested' "$CLEANUP"
 grep -Fq 'Refusing to replace an existing cleanup certificate.' "$CLEANUP"
+# Exercise the final evidence checks alone, never the destructive cleanup body.
+(
+  fixture=$(mktemp -d "${TMPDIR:-/tmp}/agi-cleanup-check.XXXXXXXX")
+  trap 'rm -rf "$fixture"' EXIT
+  EVIDENCE_ROOT=$fixture/evidence
+  EXPECTED_EVIDENCE_DIRECTORY=$EVIDENCE_ROOT/run
+  EXPECTED_ENROLLMENT_RECEIPT=$EXPECTED_EVIDENCE_DIRECTORY/enrollment-receipt.json
+  EXPECTED_CLEANUP_CERTIFICATE=$EXPECTED_EVIDENCE_DIRECTORY/root-cleanup.txt
+  mkdir -p "$EXPECTED_EVIDENCE_DIRECTORY"
+  touch "$EXPECTED_ENROLLMENT_RECEIPT" "$EXPECTED_CLEANUP_CERTIFICATE"
+  # Called by the extracted checks below.
+  # shellcheck disable=SC2329
+  stat() {
+    case "$2:$3" in
+      "%U:%G:%a:$ATTESTER") echo root:root:755 ;;
+      "%U:%G:%a:$EVIDENCE_ROOT") echo root:root:711 ;;
+      "%u:%a:$EXPECTED_EVIDENCE_DIRECTORY") echo 0:710 ;;
+      "%u:%a:$EXPECTED_ENROLLMENT_RECEIPT") echo 0:444 ;;
+      "%u:%a:$EXPECTED_CLEANUP_CERTIFICATE") echo "$certificate_owner_mode" ;;
+      *) return 1 ;;
+    esac
+  }
+  check_evidence() (
+    certificate_owner_mode=$1
+    # shellcheck source=/dev/null
+    source "$fixture/check-evidence.sh"
+  )
+  awk '/^if \[\[ ! -f "\$ATTESTER" / { capture=1 }
+       capture { print }
+       capture && /^fi$/ { exit }' "$CLEANUP" > "$fixture/check-evidence.sh"
+  test -s "$fixture/check-evidence.sh"
+  check_evidence 0:444
+  for invalid in 1:444 0:644; do
+    if check_evidence "$invalid" 2>/dev/null; then
+      echo "Cleanup accepted invalid certificate ownership or mode: $invalid" >&2
+      exit 1
+    fi
+  done
+  rm "$EXPECTED_CLEANUP_CERTIFICATE"
+  ln -s "$EXPECTED_ENROLLMENT_RECEIPT" "$EXPECTED_CLEANUP_CERTIFICATE"
+  if check_evidence 0:444 2>/dev/null; then
+    echo "Cleanup accepted a symlink in place of the certificate." >&2
+    exit 1
+  fi
+)
+grep -Fq 'RemainAfterExit=no' "$PREPARE"
 grep -Fq 'source_cleanup_certificate_sha256' "$ATTESTER"
 grep -Fq 'enrollment_receipt_sha256' "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"
 grep -Fq 'runner_group_id' "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER"
