@@ -226,6 +226,70 @@ awk '
   capture { print }
 ' "$OPERATIONS" | bash -n
 
+SOURCE_ACCESS_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-source-access.XXXXXXXX")
+trap 'rm -rf "$SOURCE_ACCESS_FIXTURE"' EXIT HUP INT TERM
+awk '
+  $0 == "## Exact CRB Checkout And Token Staging" { section = 1; next }
+  section && $0 == "```bash" { capture = 1; next }
+  capture && $0 == "```" { exit }
+  capture { print }
+' "$OPERATIONS" > "$SOURCE_ACCESS_FIXTURE/runbook.sh"
+python3 - "$SOURCE_ACCESS_FIXTURE/runbook.sh" <<'PY'
+import pathlib
+import sys
+
+runbook = pathlib.Path(sys.argv[1]).read_text()
+required = (
+    "export AGI_OPERATOR_GROUP=agi-runner-admins",
+    'getent group "$AGI_OPERATOR_GROUP" >/dev/null',
+    "id -nG | tr ' ' '\\n' | grep -Fx \"$AGI_OPERATOR_GROUP\" >/dev/null",
+    'sudo chown -R root:"$AGI_OPERATOR_GROUP" "$SOURCE_DIR"',
+    'sudo chmod -R u=rwX,g=rX,o= "$SOURCE_DIR"',
+    'test "$(stat -c \'%U:%G:%a\' "$SOURCE_DIR")" = \\\n'
+    '  "root:$AGI_OPERATOR_GROUP:750"',
+    'WRITABLE_PATH=$(find "$SOURCE_DIR" -xdev -perm /0022 -print -quit)',
+    'test -z "$WRITABLE_PATH"',
+    'test -x \\\n'
+    '  "$SOURCE_DIR/.github/runner/agi/lease-libkrun-registration-token.sh"',
+    'test -r \\\n'
+    '  "$SOURCE_DIR/.github/runner/agi/stage-libkrun-registration-token.py"',
+)
+for statement in required:
+    if runbook.count(statement) != 1:
+        raise SystemExit(f"required source-access statement missing or repeated: {statement}")
+if runbook.count("chmod ") != 1:
+    raise SystemExit("source-access block must contain exactly one chmod command")
+PY
+mkdir -p "$SOURCE_ACCESS_FIXTURE/source/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > \
+  "$SOURCE_ACCESS_FIXTURE/source/bin/helper.sh"
+printf 'reviewed bytes\n' > "$SOURCE_ACCESS_FIXTURE/source/data.txt"
+chmod 700 "$SOURCE_ACCESS_FIXTURE/source" "$SOURCE_ACCESS_FIXTURE/source/bin"
+chmod 700 "$SOURCE_ACCESS_FIXTURE/source/bin/helper.sh"
+chmod 600 "$SOURCE_ACCESS_FIXTURE/source/data.txt"
+chmod -R u=rwX,g=rX,o= "$SOURCE_ACCESS_FIXTURE/source"
+python3 - "$SOURCE_ACCESS_FIXTURE/source" <<'PY'
+import pathlib
+import stat
+import sys
+
+source = pathlib.Path(sys.argv[1])
+expected_modes = {
+    source: 0o750,
+    source / "bin": 0o750,
+    source / "bin" / "helper.sh": 0o750,
+    source / "data.txt": 0o640,
+}
+for path, expected in expected_modes.items():
+    actual = stat.S_IMODE(path.stat().st_mode)
+    if actual != expected:
+        raise SystemExit(f"{path}: expected {expected:o}, got {actual:o}")
+    if actual & 0o022:
+        raise SystemExit(f"{path}: group/other write permission remains")
+PY
+rm -rf "$SOURCE_ACCESS_FIXTURE"
+trap - EXIT HUP INT TERM
+
 ARGUMENT_FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/agi-finalizer-arguments.XXXXXXXX")
 trap 'rm -rf "$ARGUMENT_FIXTURE"' EXIT HUP INT TERM
 awk '
