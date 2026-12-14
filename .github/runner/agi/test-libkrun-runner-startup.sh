@@ -374,6 +374,14 @@ grep -Fq '(.token | test("^[!-~]{20,1023}$"))' "$OPERATIONS"
 grep -Fq '.can_admins_bypass' "$OPERATIONS"
 grep -Fq '.prevent_self_review' "$OPERATIONS"
 grep -Fq 'sha256:%s %s' "$OPERATIONS"
+grep -Fq 'sudo -kn "$ATTESTER" --check-installation' "$OPERATIONS"
+grep -Fq 'cleanup_attester_installation=verified' "$ATTESTER"
+awk '/\/usr\/sbin\/visudo -cf -/ { checked = 1 }
+     /gh workflow run agi-cohort-dispatch.yml/ { ready = checked; exit }
+     END { exit !ready }' "$OPERATIONS"
+awk '/\/usr\/sbin\/visudo -cf -/ { checked = 1 }
+     /systemctl stop "\$SHARED_SERVICE"/ { ready = checked; exit }
+     END { exit !ready }' "$PREPARE"
 grep -Fq 'sudo -n -l "$ATTESTER"' "$OPERATIONS"
 grep -Fq 'cleanup-verified-no-comparison' "$OPERATIONS"
 grep -Fq 'test "$RUN_CONCLUSION" = success' "$OPERATIONS"
