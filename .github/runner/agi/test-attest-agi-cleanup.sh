@@ -599,6 +599,8 @@ unset MOCK_RUNNER_SERVICE_STATE
 MOCK_CLEANUP_SERVICE_STATE=active
 export MOCK_CLEANUP_SERVICE_STATE
 expect_failure active-cleanup-service run_attester "$OUTPUT_PARENT/active-cleanup.json"
+MOCK_CLEANUP_SERVICE_STATE=failed
+expect_failure failed-cleanup-service run_attester "$OUTPUT_PARENT/failed-cleanup.json"
 unset MOCK_CLEANUP_SERVICE_STATE
 
 if [[ "$EUID" -ne 0 ]]; then

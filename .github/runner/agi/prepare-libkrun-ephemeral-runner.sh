@@ -352,7 +352,7 @@ ConditionPathExists=$STATE_DIR
 [Service]
 Type=oneshot
 ExecStart=$CLEANUP_HELPER
-RemainAfterExit=yes
+RemainAfterExit=no
 
 [Install]
 WantedBy=multi-user.target
