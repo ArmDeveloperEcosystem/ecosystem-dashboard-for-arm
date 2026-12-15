@@ -188,6 +188,32 @@ require a reimaged, snapshotted, or otherwise immutable worker baseline.
 6. Keep all AGI evidence non-publishable until a human reviews parity and any
    expected OS difference.
 
+## Package review before migration
+
+From a clean checkout, use the same pinned YAML parser as foundation CI:
+
+```bash
+python3 -B .github/scripts/agi_workflow_inventory.py --batch-review \
+  --repo-root . --expected-repository-sha "$(git rev-parse HEAD)" \
+  | jq '.rows[] | select(.slug == "gzip" or .slug == "openssl")'
+```
+
+The report checks the full package-to-batch mapping before filtering. Use
+the slug, source digest, batch, job and blockers to assign one reviewer per
+package. Risk categories are for triage, not permission to run. This file is
+not a cohort manifest or evidence.
+
+Use `--review-waves` instead of `--batch-review` to group the same rows
+into review sets of up to five, sorted by batch, category and job. Each
+set stays within one batch and one category. Blocked packages remain in
+the report. These groups are for planning only, not dispatch inputs.
+
+On a disposable test system with preinstalled tools, a non-root user can run
+`python3 -B .github/scripts/agi_user_space_probe.py --package gzip`
+or substitute `openssl`. These offline diagnostics do not install packages,
+run Test 6, or certify a runner. A host-only result is not Linux Arm64 evidence;
+even a Linux Arm64 result does not identify AGI hardware.
+
 ## Remaining Gates Before Migration
 
 1. Complete the runner-group and protected-environment controls above.

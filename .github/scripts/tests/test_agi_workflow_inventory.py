@@ -92,6 +92,16 @@ def _git_query(
         return status
     if arguments == ("ls-files", "-z", "--", ".github/workflows"):
         return _tracked_workflow_bytes(committed_files)
+    if arguments == (
+        "ls-tree",
+        "-z",
+        "--name-only",
+        "--full-tree",
+        head,
+        "--",
+        ".github/workflows/",
+    ):
+        return _tracked_workflow_bytes(committed_files)
     if (
         len(arguments) == 6
         and arguments[:3] == ("ls-tree", "-z", "--full-tree")
@@ -187,6 +197,17 @@ def workflow_document(
             }
         },
     }
+
+
+def workflow_row(document: dict[str, object]) -> dict[str, object]:
+    path = Path(".github/workflows/test-alpha.yml")
+    return inventory._workflow_row(
+        path=path,
+        relative_path=path.as_posix(),
+        slug="alpha",
+        document=document,
+        workflow_sha256="1" * 64,
+    )
 
 
 def write_workflow(
@@ -302,6 +323,98 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 document = workflow_document("alpha", run=run)
                 self.assertEqual(expected, inventory.classify_workflow(document))
+
+    def test_job_container_and_services_require_isolation(self) -> None:
+        for fields in (
+            {"container": "ubuntu:22.04"},
+            {"container": {"image": "ubuntu:22.04"}},
+            {"services": {"db": {"image": "postgres"}}},
+        ):
+            with self.subTest(fields=fields):
+                document = workflow_document("alpha", run="apt-get install alpha")
+                job = document["jobs"]["package"]  # type: ignore[index]
+                job.update(fields)
+                row = workflow_row(document)
+                self.assertEqual("service/container", row["category"])
+                self.assertEqual("medium", row["risk_tier"])
+                self.assertIn("service_or_container_isolation", row["blockers"])
+                self.assertEqual("package manager", row["install_mode"])
+                for run, expected in (
+                    ("test -e /dev/kvm", "hardware/KVM"),
+                    ("xvfb-run true", "desktop/manual"),
+                ):
+                    job["steps"][0]["run"] = run
+                    row = workflow_row(document)
+                    self.assertEqual(expected, row["category"])
+                    self.assertIn("service_or_container_isolation", row["blockers"])
+
+    def test_shell_isolation_survives_higher_priority_categories(self) -> None:
+        common = {"runner_migration_required", "service_or_container_isolation"}
+        for install, test, category, blockers in (
+            (
+                "cmake .; test -e /dev/kvm",
+                "docker run --rm image",
+                "hardware/KVM",
+                {"specialized_hardware_or_kvm", "source_build_toolchain"},
+            ),
+            (
+                "apt-get install alpha; systemctl start alpha",
+                "xvfb-run alpha",
+                "desktop/manual",
+                {"desktop_or_manual_validation", "manual_review_lane"},
+            ),
+        ):
+            with self.subTest(category=category):
+                document = workflow_document("alpha", run=install)
+                steps = document["jobs"]["package"]["steps"]  # type: ignore[index]
+                steps.insert(1, {"id": "test5", "run": test})
+                row = workflow_row(document)
+                self.assertEqual(category, row["category"])
+                self.assertEqual("high", row["risk_tier"])
+                self.assertEqual(sorted(common | blockers), row["blockers"])
+
+    def test_broker_start_is_distinct_from_client_or_help(self) -> None:
+        document = workflow_document("alpha", run="apt-get install mosquitto")
+        steps = document["jobs"]["package"]["steps"]  # type: ignore[index]
+        steps.append({"id": "test2", "run": "mosquitto -h; mosquitto_pub --help"})
+        self.assertEqual("package manager", inventory.classify_workflow(document))
+        steps.append({"id": "test5", "run": 'mosquitto -p "$PORT" -v > broker.log &'})
+        self.assertEqual("service/container", inventory.classify_workflow(document))
+
+    def test_exclusions_precede_baseline_and_install_boundaries(self) -> None:
+        for identifier, name in (
+            ("test6", "Test 1 - Setup"),
+            ("regression", "Test 5 - Setup"),
+            ("summary", "Test 2 - Setup"),
+            ("test1", "Test 6 - Setup"),
+            ("test2", "Regression check"),
+            ("test3", "Job summary"),
+        ):
+            with self.subTest(identifier=identifier, name=name):
+                document = workflow_document("alpha", run="apt-get install alpha")
+                job = document["jobs"]["package"]  # type: ignore[index]
+                job["steps"].insert(
+                    0, {"id": identifier, "name": name, "run": "docker run image"}
+                )
+                job["steps"].append({"name": "Test 1 - Ready", "run": "echo ready"})
+                self.assertEqual("package manager", inventory.infer_install_mode(job))
+                self.assertEqual(
+                    "package manager", inventory.classify_workflow(document)
+                )
+                self.assertNotIn(
+                    "service_or_container_isolation", workflow_row(document)["blockers"]
+                )
+
+    def test_declared_appimage_is_an_artifact_not_a_container(self) -> None:
+        for mode, expected in (
+            ("official_appimage", "binary artifact"),
+            ("AppImage", "binary artifact"),
+            ("container_image", "container image"),
+        ):
+            with self.subTest(mode=mode):
+                document = workflow_document("alpha", run=f"echo install_mode={mode}")
+                job = document["jobs"]["package"]  # type: ignore[index]
+                self.assertEqual(expected, inventory.infer_install_mode(job))
 
     def test_test6_summary_and_output_wording_do_not_change_category(self) -> None:
         document = workflow_document(
@@ -635,6 +748,17 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(inventory.InventoryError, "not tracked"):
                 build_inventory(root, committed_files=committed_files)
 
+    def test_missing_committed_candidate_is_rejected_even_with_clean_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            alpha = write_workflow(root, "alpha")
+            committed_files = {
+                alpha.relative_to(root).as_posix(): alpha.read_bytes(),
+                ".github/workflows/test-absent.yaml": alpha.read_bytes(),
+            }
+            with self.assertRaisesRegex(inventory.InventoryError, "test-absent.yaml"):
+                build_inventory(root, committed_files=committed_files)
+
     def test_commit_tree_entry_must_be_a_regular_blob(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -801,8 +925,108 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                 "runner_migration_required", rows["agi"]["blockers"]
             )
 
+    def test_review_waves_preserve_blockers_and_group_by_batch_and_category(self):
+        rows = [
+            {"batch": 1 + i // 45, "category": "source build", "job": f"test-{i:03}",
+             "blockers": ["runner_migration_required"]}
+            for i in range(966)
+        ]
+        rows[3]["category"] = "hardware/KVM"
+        result = inventory._review_waves({"repository_sha": EXPECTED_SHA, "rows": rows[::-1]})
+        self.assertIs(result["execution_enabled"], False)
+        self.assertIs(result["publishable"], False)
+        self.assertEqual(result["repository_sha"], EXPECTED_SHA)
+        waves = result["waves"]
+        self.assertEqual(waves[0], [rows[3]])
+        self.assertEqual(waves[1], [*rows[:3], *rows[4:6]])
+        self.assertCountEqual([r for wave in waves for r in wave], rows)
+        for wave in waves:
+            self.assertTrue(1 <= len(wave) <= 5)
+            self.assertEqual(len({(r["batch"], r["category"]) for r in wave}), 1)
+
+    def test_batch_review_preserves_blockers_and_rejects_inconsistent_batches(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "orchestration_contract.BATCH_COUNT", 2
+        ), mock.patch.object(inventory, "_run_git", side_effect=_git_query):
+            root = Path(directory).resolve()
+            workflows = write_workflow(root, "gzip").parent
+            write_workflow(root, "pigz")
+
+            def batch(number, slug, *, job=None, needs=None, extra=""):
+                job = job or f"test-{slug}"
+                needs = f"[{job}]" if needs is None else needs
+                (workflows / f"test-all-packages-batch{number}.yml").write_text(
+                    f"jobs:\n  {job}:\n"
+                    f"    uses: ./.github/workflows/test-{slug}.yml\n"
+                    f"  summary:\n    needs: {needs}\n{extra}",
+                    encoding="utf-8",
+                )
+
+            batch(1, "pigz")
+            batch(2, "gzip")
+            original = inventory.build_inventory(root, EXPECTED_SHA)
+            review = inventory.build_batch_review(root, original)
+            self.assertIs(review["execution_enabled"], False)
+            self.assertIs(review["publishable"], False)
+            self.assertEqual(review["rows"][0], {
+                **original["rows"][0], "batch": 2, "job": "test-gzip"
+            })
+            self.assertNotIn("batch", original["rows"][0])
+            for needs in ("[]", "[test-pigz]", "[test-gzip, test-gzip]", "test-gzip"):
+                with self.subTest(needs=needs):
+                    batch(2, "gzip", needs=needs)
+                    with self.assertRaisesRegex(inventory.InventoryError, "needs"):
+                        inventory.build_batch_review(root, original)
+            batch(2, "gzip", extra=(
+                "  test-again:\n    uses: ./.github/workflows/test-pigz.yml\n"
+            ))
+            with self.assertRaises(inventory.InventoryError):
+                inventory.build_batch_review(root, original)
+            batch(2, "gzip", job="test-pigz")
+            with self.assertRaisesRegex(inventory.InventoryError, "duplicate job"):
+                inventory.build_batch_review(root, original)
+            batch(2, "pigz", job="test-again")
+            with self.assertRaisesRegex(inventory.InventoryError, "multiple batches"):
+                inventory.build_batch_review(root, original)
+            batch(2, "missing")
+            with self.assertRaisesRegex(inventory.InventoryError, "coverage mismatch"):
+                inventory.build_batch_review(root, original)
+            batch(3, "gzip")
+            with self.assertRaisesRegex(inventory.InventoryError, "unexpected batch"):
+                inventory.build_batch_review(root, original)
+
+    def test_batch_review_parses_only_the_verified_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "orchestration_contract.BATCH_COUNT", 1
+        ), mock.patch.object(inventory, "_run_git", side_effect=_git_query):
+            root = Path(directory).resolve()
+            workflows = write_workflow(root, "gzip").parent
+            batch = workflows / "test-all-packages-batch1.yml"
+            batch.write_text(
+                "jobs:\n  test-gzip:\n    uses: ./.github/workflows/test-gzip.yml\n"
+                "  summary:\n    needs: [test-gzip]\n",
+                encoding="utf-8",
+            )
+            original = inventory.build_inventory(root, EXPECTED_SHA)
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("reopen")):
+                review = inventory.build_batch_review(root, original)
+            self.assertEqual("test-gzip", review["rows"][0]["job"])
+            with mock.patch.object(inventory, "_read_workflow_bytes", return_value=b"changed"):
+                with self.assertRaisesRegex(inventory.InventoryError, "differs from its Git blob"):
+                    inventory.build_batch_review(root, original)
+
     def test_snapshot_has_exact_authoritative_package_total(self) -> None:
         result = build_inventory(REPOSITORY_ROOT)
+        rows = {row["slug"]: row for row in result["rows"]}
+        for slug in ("openshell", "rabbitmq", "librepcb"):
+            with self.subTest(slug=slug):
+                self.assertEqual("high", rows[slug]["risk_tier"])
+                self.assertIn("service_or_container_isolation", rows[slug]["blockers"])
+        for slug in ("smcpp", "submarine"):
+            with self.subTest(slug=slug):
+                self.assertEqual("service/container", rows[slug]["category"])
+                self.assertIn("service_or_container_isolation", rows[slug]["blockers"])
+                self.assertIn("source_build_toolchain", rows[slug]["blockers"])
         self.assertEqual(966, result["summary"]["total"])
         self.assertEqual(966, len(result["rows"]))
         self.assertEqual(
@@ -817,21 +1041,21 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
             {
                 "hardware/KVM": 117,
                 "desktop/manual": 17,
-                "service/container": 212,
-                "source build": 169,
-                "package manager": 269,
+                "service/container": 215,
+                "source build": 167,
+                "package manager": 268,
                 "other": 182,
             },
             result["summary"]["by_category"],
         )
         self.assertEqual(
-            {"high": 134, "medium": 381, "low": 269, "review": 182},
+            {"high": 134, "medium": 382, "low": 268, "review": 182},
             result["summary"]["by_risk_tier"],
         )
         self.assertEqual(
             {
-                "binary artifact": 230,
-                "container image": 60,
+                "binary artifact": 231,
+                "container image": 59,
                 "other": 31,
                 "package manager": 334,
                 "source build": 311,

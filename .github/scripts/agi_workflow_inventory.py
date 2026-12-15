@@ -18,6 +18,8 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -174,8 +176,12 @@ def _verify_repository_state(
         raise InventoryError("repository worktree must be clean")
 
     tracked_raw = _run_git(root, "ls-files", "-z", "--", ".github/workflows")
+    return _git_workflow_paths(tracked_raw)
+
+
+def _git_workflow_paths(raw: bytes) -> frozenset[str]:
     try:
-        tracked = tracked_raw.decode("utf-8").split("\x00")
+        tracked = raw.decode("utf-8").split("\x00")
     except UnicodeDecodeError as exc:
         raise InventoryError("Git returned non-UTF-8 tracked paths") from exc
     if tracked and tracked[-1] == "":
@@ -360,6 +366,7 @@ _SERVICE_PATTERNS = _patterns(
     r"\bk8s\b",
     r"\bhelm\b",
     r"\bsystemctl\b",
+    r"\bmosquitto[ \t]+(?:-v[ \t]+)?-[cdp]\b",
     r"\bdaemon\b",
     r"\bserver\b",
     r"\bcluster\b",
@@ -668,7 +675,11 @@ def _is_install_setup_step(step: Mapping[str, Any]) -> bool:
 
 def _is_excluded_step(step: Mapping[str, Any]) -> bool:
     identifier = step.get("id")
-    if isinstance(identifier, str) and identifier.casefold() in {"test6", "summary"}:
+    if isinstance(identifier, str) and identifier.strip().casefold() in {
+        "test6",
+        "regression",
+        "summary",
+    }:
         return True
     name = step.get("name")
     return (
@@ -686,7 +697,12 @@ def _controlled_step_groups(
     if not isinstance(steps, list):
         return [], []
 
-    mapped_steps = [step for step in steps if isinstance(step, Mapping)]
+    # Exclusions win over a conflicting test number, even for the setup cutoff.
+    mapped_steps = [
+        step
+        for step in steps
+        if isinstance(step, Mapping) and not _is_excluded_step(step)
+    ]
     ordinals = [_baseline_ordinal(step) for step in mapped_steps]
     baseline_indexes = [
         index for index, ordinal in enumerate(ordinals) if ordinal is not None
@@ -698,8 +714,6 @@ def _controlled_step_groups(
     for index, (step, ordinal) in enumerate(zip(mapped_steps, ordinals)):
         if ordinal is not None:
             baseline.append(step)
-        if _is_excluded_step(step):
-            continue
         if ordinal == 1:
             installation.append(step)
             continue
@@ -735,42 +749,49 @@ def classify_workflow(
     """Classify controlled baseline evidence using the fixed priority order."""
 
     package_job = _classification_job(document) if job is None else job
-    installation, baseline = _controlled_step_groups(package_job)
-    lane_text = (_declared_lane_kind(package_job) or "").casefold()
+    return _classify_job(package_job)[0]
+
+
+def _classify_job(job: Mapping[str, Any]) -> tuple[str, str, bool]:
+    """Return the primary category, install mode and independent isolation need."""
+
+    installation, baseline = _controlled_step_groups(job)
+    lane_text = (_declared_lane_kind(job) or "").casefold()
     install_text = _flatten_text(installation)
     baseline_text = _flatten_text(baseline)
     controlled_text = "\n".join((lane_text, install_text, baseline_text))
-
-    ordered_signals = (
-        ("hardware/KVM", _HARDWARE_PATTERNS),
-        ("desktop/manual", _DESKTOP_PATTERNS),
-        ("service/container", _SERVICE_PATTERNS),
+    install_mode = _infer_install_mode(install_text)
+    needs_isolation = bool(
+        job.get("container")
+        or job.get("services")
+        or _matches(controlled_text, _SERVICE_PATTERNS)
     )
-    for category, patterns in ordered_signals:
-        if _matches(controlled_text, patterns):
-            return category
 
-    install_mode = infer_install_mode(package_job)
-    if install_mode == "source build" or _matches(lane_text, _SOURCE_PATTERNS):
-        return "source build"
-    if install_mode == "other" and _matches(baseline_text, _SOURCE_PATTERNS):
-        return "source build"
-    if install_mode == "package manager" or _matches(
+    if _matches(controlled_text, _HARDWARE_PATTERNS):
+        category = "hardware/KVM"
+    elif _matches(controlled_text, _DESKTOP_PATTERNS):
+        category = "desktop/manual"
+    elif needs_isolation:
+        category = "service/container"
+    elif install_mode == "source build" or _matches(lane_text, _SOURCE_PATTERNS):
+        category = "source build"
+    elif install_mode == "other" and _matches(baseline_text, _SOURCE_PATTERNS):
+        category = "source build"
+    elif install_mode == "package manager" or _matches(
         lane_text, _PACKAGE_MANAGER_PATTERNS
     ):
-        return "package manager"
-    return "other"
-
-
-def _install_step_text(job: Mapping[str, Any]) -> str:
-    installation, _ = _controlled_step_groups(job)
-    return _flatten_text(installation)
+        category = "package manager"
+    else:
+        category = "other"
+    return category, install_mode, needs_isolation
 
 
 def _map_declared_install_mode(mode: str) -> str:
     normalized = mode.casefold()
     if "source" in normalized or "build" in normalized:
         return "source build"
+    if "appimage" in normalized:
+        return "binary artifact"
     if any(token in normalized for token in ("container", "docker", "image")):
         return "container image"
     if any(
@@ -778,7 +799,7 @@ def _map_declared_install_mode(mode: str) -> str:
         for token in ("package", "apt", "pip", "pypi", "npm", "snap", "conda")
     ):
         return "package manager"
-    if any(token in normalized for token in ("artifact", "binary", "appimage", "tar")):
+    if any(token in normalized for token in ("artifact", "binary", "tar")):
         return "binary artifact"
     if "manual" in normalized:
         return "manual"
@@ -788,7 +809,11 @@ def _map_declared_install_mode(mode: str) -> str:
 def infer_install_mode(job: Mapping[str, Any]) -> str:
     """Infer one stable high-level installation mode from the install step."""
 
-    text = _install_step_text(job)
+    installation, _ = _controlled_step_groups(job)
+    return _infer_install_mode(_flatten_text(installation))
+
+
+def _infer_install_mode(text: str) -> str:
     declared = {
         _map_declared_install_mode(match.group(1))
         for match in _INSTALL_MODE_RE.finditer(text)
@@ -830,18 +855,21 @@ def _lane_kind(job: Mapping[str, Any], category: str) -> str:
 
 
 def _blockers(
-    *, category: str, runner: str, lane_kind: str, install_mode: str
+    *, category: str, runner: str, lane_kind: str, install_mode: str, needs_isolation: bool
 ) -> list[str]:
     blockers: set[str] = set()
     category_blocker = {
         "hardware/KVM": "specialized_hardware_or_kvm",
         "desktop/manual": "desktop_or_manual_validation",
-        "service/container": "service_or_container_isolation",
-        "source build": "source_build_toolchain",
         "other": "manual_classification",
     }.get(category)
     if category_blocker is not None:
         blockers.add(category_blocker)
+    # Category priority must not hide independent installation or isolation needs.
+    if needs_isolation:
+        blockers.add("service_or_container_isolation")
+    if category == "source build" or install_mode == "source build":
+        blockers.add("source_build_toolchain")
     if runner != APPROVED_AGI_LANE:
         blockers.add("runner_migration_required")
     if "manual" in lane_kind.casefold():
@@ -860,8 +888,7 @@ def _workflow_row(
     workflow_sha256: str,
 ) -> dict[str, Any]:
     job, runner = _validate_package_contract(document, path)
-    category = classify_workflow(document, job)
-    install_mode = infer_install_mode(job)
+    category, install_mode, needs_isolation = _classify_job(job)
     lane_kind = _lane_kind(job, category)
     return {
         "path": relative_path,
@@ -877,6 +904,7 @@ def _workflow_row(
             runner=runner,
             lane_kind=lane_kind,
             install_mode=install_mode,
+            needs_isolation=needs_isolation,
         ),
     }
 
@@ -926,15 +954,39 @@ def build_inventory(
     workflow_bytes: list[tuple[str, bytes]] = []
     slug_paths: dict[str, str] = {}
 
-    for path, slug in _candidate_paths(workflows_dir):
+    # A clean index can still omit a committed workflow from a sparse checkout.
+    candidates = _candidate_paths(workflows_dir)
+    discovered = {path.relative_to(root).as_posix() for path, _ in candidates}
+    untracked = discovered - tracked_paths
+    if untracked:
+        raise InventoryError(f"workflow is not tracked by Git: {min(untracked)}")
+    tree_raw = _run_git(
+        root,
+        "ls-tree",
+        "-z",
+        "--name-only",
+        "--full-tree",
+        expected_repository_sha,
+        "--",
+        ".github/workflows/",
+    )
+    committed = {
+        path for path in _git_workflow_paths(tree_raw)
+        if _candidate_slug(Path(path)) is not None
+    }
+    if discovered != committed:
+        raise InventoryError(
+            "workflow candidate set differs from the expected Git tree: "
+            f"{min(discovered ^ committed)}"
+        )
+
+    for path, slug in candidates:
         relative_path = path.relative_to(root).as_posix()
         if slug in slug_paths:
             raise InventoryError(
                 f"duplicate package slug {slug!r} in "
                 f"{slug_paths[slug]} and {relative_path}"
             )
-        if relative_path not in tracked_paths:
-            raise InventoryError(f"workflow is not tracked by Git: {relative_path}")
         committed_raw = _read_committed_workflow_bytes(
             root, expected_repository_sha, relative_path
         )
@@ -989,6 +1041,96 @@ def build_inventory(
     }
 
 
+def _batch_registrations(raw: bytes, path: str) -> dict[str, str]:
+    """Validate the whole jobs mapping using only the verified Git blob."""
+    from batch_artifact_attestation import MAX_PACKAGES_PER_BATCH
+
+    document = parse_workflow_bytes(raw, path)
+    jobs = _mapping(document.get("jobs"), f"{path} jobs")
+    summary = _mapping(jobs.get("summary"), f"{path} summary")
+    if next(reversed(jobs)) != "summary" or "uses" in summary:
+        raise InventoryError(f"{path} must end with the summary job")
+    if not 1 <= len(jobs) - 1 <= MAX_PACKAGES_PER_BATCH:
+        raise InventoryError(f"{path} has an invalid package count")
+
+    registrations = {}
+    for job, definition in jobs.items():
+        if job == "summary":
+            continue
+        uses = _mapping(definition, f"{path} job {job}").get("uses")
+        if (
+            not re.fullmatch(r"test-[A-Za-z0-9][A-Za-z0-9_-]{0,99}", job)
+            or not isinstance(uses, str)
+            or not re.fullmatch(r"\./\.github/workflows/test-[A-Za-z0-9][A-Za-z0-9_-]*\.yml", uses)
+        ):
+            raise InventoryError(f"{path} has a malformed package job: {job}")
+        registrations[job] = uses.removeprefix("./")
+    if summary.get("needs") != list(registrations):
+        raise InventoryError(f"{path} summary needs must match the ordered package jobs")
+    return registrations
+
+
+def build_batch_review(root: Path, inventory: dict[str, Any]) -> dict[str, Any]:
+    """Join the complete inventory to the reviewed batches, never a dispatch plan."""
+    from orchestration_contract import BATCH_COUNT, expected_workflow_path
+
+    sha = inventory["repository_sha"]
+    batches = {expected_workflow_path(i): i for i in range(1, BATCH_COUNT + 1)}
+    tracked = _verify_repository_state(root, sha)
+    actual = {
+        path for path in tracked
+        if re.fullmatch(r"\.github/workflows/test-all-packages-batch[0-9]+\.ya?ml", path)
+    }
+    if actual != batches.keys():
+        raise InventoryError(f"unexpected batch set: {min(actual ^ batches.keys())}")
+
+    registrations = {}
+    seen_jobs: set[str] = set()
+    for path, batch in batches.items():
+        source = root / path
+        committed = _read_committed_workflow_bytes(root, sha, path)
+        if _read_workflow_bytes(source) != committed:
+            raise InventoryError(f"batch differs from its Git blob: {path}")
+        for job, package in _batch_registrations(committed, path).items():
+            if package in registrations:
+                raise InventoryError(f"workflow registered in multiple batches: {package}")
+            if job in seen_jobs:
+                raise InventoryError(f"duplicate job across batches: {job}")
+            seen_jobs.add(job)
+            registrations[package] = {"batch": batch, "job": job}
+    paths = {row["path"] for row in inventory["rows"]}
+    if paths != registrations.keys():
+        raise InventoryError(f"batch coverage mismatch: {min(paths ^ registrations.keys())}")
+    _verify_repository_state(root, sha)
+    return {
+        "schema": "arm-dashboard-agi-batch-review",
+        "version": 1,
+        "repository_sha": sha,
+        "batch_count": BATCH_COUNT,
+        "execution_enabled": False,
+        "publishable": False,
+        "rows": [row | registrations[row["path"]] for row in inventory["rows"]],
+    }
+
+
+def _review_waves(review: dict[str, Any]) -> dict[str, Any]:
+    """Partition the verified batch map without changing blockers or admission."""
+    size = 5
+    rows = sorted(review["rows"], key=itemgetter("batch", "category", "job"))
+    waves = []
+    for _, group in groupby(rows, key=itemgetter("batch", "category")):
+        members = list(group)
+        waves.extend(members[i:i + size] for i in range(0, len(members), size))
+    return {
+        "schema": "arm-dashboard-agi-review-waves",
+        "version": 1,
+        "repository_sha": review["repository_sha"],
+        "execution_enabled": False,
+        "publishable": False,
+        "waves": waves,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Emit a deterministic JSON inventory of package workflows."
@@ -1004,16 +1146,32 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="trusted full Git commit SHA expected at repository HEAD",
     )
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument(
+        "--batch-review",
+        action="store_true",
+        help="verify one-to-one batch coverage and include job names for manual review",
+    )
+    reports.add_argument(
+        "--review-waves",
+        action="store_true",
+        help="group verified rows by batch and category for offline review only",
+    )
     return parser
 
 
 def _main(arguments: Sequence[str]) -> int:
     options = _build_parser().parse_args(arguments)
-    print(
-        canonical_json(
-            build_inventory(options.repo_root, options.expected_repository_sha)
-        )
-    )
+    root = options.repo_root.resolve()
+    inventory = build_inventory(root, options.expected_repository_sha)
+    if options.batch_review or options.review_waves:
+        try:
+            inventory = build_batch_review(root, inventory)
+        except (ValueError, OSError) as exc:
+            raise InventoryError(f"cannot verify batch registrations: {exc}") from exc
+    if options.review_waves:
+        inventory = _review_waves(inventory)
+    print(canonical_json(inventory))
     return 0
 
 
