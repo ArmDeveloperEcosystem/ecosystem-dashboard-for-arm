@@ -51,6 +51,10 @@ gh workflow run arm64-package-rehearsal.yml \
 
 If **Validate package selection** fails, check the input against the manifest
 at the run's commit. No matrix artifacts are expected for a rejected plan.
+The plan verifies the SHA-256 digest of every selected workflow. Each job
+rechecks its own workflow before building the image. An unreviewed change
+to a selected workflow rejects the whole plan, but changes to unselected
+workflows do not block the run. The safeguard tests use isolated fixtures.
 
 For a failed check, open its package and OS job, then download the matching
 artifact from the run summary within seven days:
@@ -65,8 +69,14 @@ one `status` value. For example, `figtree` can write `status=failed` and
 then `status=passed` in the same step. Do not take the last value as a pass.
 Review the step output before attributing the failure to the package or OS.
 
-**Review these flagged workflows even if they report a pass:**
+**`probe-review-required` is a failed check.** The following workflows can
+report five passes without proving the named condition. Inspect `package.log`
+for the evidence below. Retrying the same revision will not clear the flag.
 
+- [gmp](workflows/test-gmp.yml): verify Test 5 found the C++ header
+  `gmpxx.h`. The step also passes when the header is missing.
+- [in-toto](workflows/test-in-toto.yml): verify Test 5 ran `in-toto-keygen`
+  and created the key file. It also passes when the command is absent.
 - [memtester](workflows/test-memtester.yml): verify the invalid argument was
   rejected. Both branches of the usage check report a pass.
 - [mopac](workflows/test-mopac.yml): check the calculation output for
@@ -74,7 +84,7 @@ Review the step output before attributing the failure to the package or OS.
 - [gromacs](workflows/test-gromacs.yml): verify linkage to `libgromacs` or
   confirm a static build. The linkage check passes even when no match is found.
 
-After diagnosing the failure, **start a new dispatch with only the failed
+For a retryable failure, **start a new dispatch with only the failed
 slug**. For example, if only `expat` failed, enter `expat` instead of
 `gzip expat`. Both OS checks run again. Do not use **Re-run jobs**. Compare
 the commit SHAs because a new dispatch uses the current upstream `main`.

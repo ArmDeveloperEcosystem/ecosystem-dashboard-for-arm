@@ -19,7 +19,7 @@ BASE = {
 
 ROOT = HERE.parents[2]
 # These workflows have success paths that do not prove the tested condition.
-REVIEW = {"gromacs", "memtester", "mopac"}
+REVIEW = {"gmp", "gromacs", "in-toto", "memtester", "mopac"}
 
 
 def locked(package, root=ROOT):
