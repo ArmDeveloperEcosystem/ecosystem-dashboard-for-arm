@@ -78,7 +78,10 @@ if grep -Fq -- '--name "$EPHEMERAL_LABEL"' "$PREPARE"; then
   echo "The full routing label must not be reused as GitHub's bounded runner name." >&2
   exit 1
 fi
-grep -Fq 'systemctl reset-failed "$SERVICE" "$CLEANUP_SERVICE"' "$PREPARE"
+if grep -Fq 'systemctl reset-failed' "$PREPARE"; then
+  echo "Preparation must preserve failed-unit diagnostics." >&2
+  exit 1
+fi
 grep -Fq 'rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"' "$PREPARE"
 test "$(grep -Fc 'count_matching_processes \' "$PREPARE")" -eq 2
 test "$(awk '
@@ -455,6 +458,184 @@ printf '{"token":"%s"}\n' "$token_value" | \
   > "$TOKEN_STREAM_FIXTURE/actual"
 printf '%s' "$token_value" > "$TOKEN_STREAM_FIXTURE/expected"
 cmp -s "$TOKEN_STREAM_FIXTURE/expected" "$TOKEN_STREAM_FIXTURE/actual"
+
+# Exercise the real child program with an execve probe, never runuser or config.sh.
+python3 -I - "$PREPARE" "$TOKEN_STREAM_FIXTURE" <<'PY'
+import hashlib
+import pathlib
+import shlex
+import subprocess
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text()
+fixture = pathlib.Path(sys.argv[2]).resolve()
+section = source.split("# BEGIN_RUNNER_CONFIGURATION\n")[1].split("# END_RUNNER_CONFIGURATION")[0]
+assert 'configure_runner < "$TOKEN_FILE" 9>&-' in section
+assert 'stat -Lc "$TOKEN_STAT_FORMAT" /proc/self/fd/0' in section
+assert '"$TOKEN_FILE_ID" != 0:0:600:1:*' in source
+assert "REGISTRATION_TOKEN=" not in source
+assert "verify_token_descriptor || return 1" in section
+if sys.platform == "linux":
+    # Equal dummy bytes on distinct inodes. No root ownership or runuser required.
+    verify = section.split("configure_runner()")[0]
+    assert "/usr/sbin/runuser" not in verify
+    stat_format = next(line for line in source.splitlines() if line.startswith("TOKEN_STAT_FORMAT="))
+    code = "set -eu\n" + stat_format + "\n" + verify + """
+TOKEN_FILE_ID=$(stat -c "$TOKEN_STAT_FORMAT" -- actual)
+verify_token_descriptor
+"""
+    for name, status in (("actual", 0), ("expected", 1)):
+        with (fixture / name).open("rb") as stream:
+            result = subprocess.run(["bash", "-c", code], cwd=fixture, stdin=stream,
+                                    capture_output=True, timeout=5, env={})
+        assert result.returncode == status, result
+        assert (b"input changed" in result.stderr) == (status == 1)
+
+command = section[section.index("/usr/sbin/runuser"):].split("\n}\n")[0]
+argv = shlex.split(command.replace("\\\n", ""))
+assert argv[:14] == [
+    "/usr/sbin/runuser", "--user", "$RUNNER_USER", "--group", "$RUNNER_GROUP",
+    "--supp-group", "$WORK_GROUP", "--", "/usr/bin/env", "-i", "/usr/bin/python3",
+    "-I", "-S", "-c",
+]
+assert argv[15:] == [
+    "$RUNNER_USER", "$INSTALL_DIR/config.sh", "--unattended", "--ephemeral",
+    "--disableupdate", "--no-default-labels", "--url", "$ORGANIZATION_URL",
+    "--runnergroup", "$RUNNER_GROUP_NAME", "--name", "$EPHEMERAL_NAME",
+    "--labels", "$EPHEMERAL_LABEL", "--work", "_work",
+]
+probe = """
+import hashlib, os, sys
+def check_exec(path, args, env):
+    assert path == sys.argv[2] and args == sys.argv[2:]
+    assert os.getcwd() == os.path.dirname(path)
+    assert os.path.samestat(os.fstat(0), os.stat(os.devnull))
+    token = env.pop("ACTIONS_RUNNER_INPUT_TOKEN")
+    assert all(token not in arg for arg in args)
+    assert env == {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "USER": "fixture", "LOGNAME": "fixture", "HOME": "/home/fixture",
+        "SHELL": "/usr/sbin/nologin",
+    }
+    print(hashlib.sha256(token.encode("ascii")).hexdigest())
+os.execve = check_exec
+"""
+child = [sys.executable, "-I", "-S", "-c", probe + argv[14],
+         "fixture", str(fixture / "config.sh"), *argv[17:]]
+for token in ((fixture / "actual").read_bytes(), b"x" * 20, b"!" * 1023, b"$'\\;*" * 8,
+              b"", b"x" * 19, b"x" * 1024, b"x" * 20 + b"\n", b"x " * 20,
+              b"x" * 20 + b"\0", b"x" * 20 + b"\xff"):
+    result = subprocess.run(child, input=token, capture_output=True, timeout=5,
+                            env={"UNTRUSTED": "must-not-survive"})
+    if 20 <= len(token) <= 1023 and all(33 <= b <= 126 for b in token):
+        assert result.returncode == 0 and not result.stderr
+        assert result.stdout == hashlib.sha256(token).hexdigest().encode() + b"\n"
+    else:
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr == b"The organization runner registration token is malformed.\n"
+
+# Exercise the exit trap in fresh shells with no external commands on PATH.
+handler = source.split("# BEGIN_PREPARATION_RECOVERY\n")[1].split("# END_PREPARATION_RECOVERY")[0]
+assert source.index("trap recover_preparation EXIT") < source.index("install -d -m 0755")
+assert source.index("cleanup_armed=true") < source.index('systemctl stop "$SHARED_SERVICE"')
+assert section.index("configured=true") > section.index("configure_runner <")
+disarm = "trap cleanup_token EXIT\ntrap - HUP INT TERM"
+assert source.index(disarm) > source.index('echo "enrollment_receipt_sha256=')
+assert "early_rollback() {" in handler
+stubs = """
+set -Eeuo pipefail
+PATH=/nonexistent
+exec 9</dev/null 3>&1
+INSTALL_DIR=$1
+failure=$2
+SERVICE=worker CLEANUP_SERVICE=cleanup SHARED_SERVICE=shared
+RUNNER_USER=control JOB_USER=job WORK_GROUP=work JOB_GROUP=job RUNNER_GROUP=control
+STATE_DIR=state EVIDENCE_ROOT=evidence SHARED_DROPIN_DIR=dropin
+ADMISSION_HOOK=hook ADMISSION_CONFIG=config COMMAND_GUARD=guard JOB_SANDBOX=sandbox
+ATTESTER=attester CLEANUP_HELPER=helper SHARED_DROPIN=gate
+record() {
+  if ( : <&9 ) 2>/dev/null; then
+    [[ "$*" != "start cleanup" ]] || echo lock-still-open >&3
+  else
+    [[ "$*" == "start cleanup" ]] || echo lock-lost >&3
+  fi
+  echo "$*" >&3
+  [[ "$*" != "$failure" ]]
+}
+cleanup_token() { record token; }
+flock() { record "flock $*"; }
+systemctl() {
+  if [[ "$1" == show ]]; then
+    if [[ "$4" == worker ]]; then echo not-found; else echo loaded; fi
+  else
+    record "$@"
+  fi
+}
+getent() { return "$lookup_status"; }
+pkill() { return "$kill_status"; }
+lookup_status=0 kill_status=1
+userdel() { record userdel "$1"; }
+groupdel() { record groupdel "$1"; }
+rm() { record rm "${!#}"; }
+rmdir() { record rmdir "${!#}"; }
+"""
+absence = source.split("# BEGIN_PREPARATION_ABSENCE\n")[1].split("# END_PREPARATION_ABSENCE")[0]
+assert source.index("# BEGIN_PREPARATION_ABSENCE") < source.index("trap recover_preparation EXIT")
+def precheck(setup):
+    return subprocess.run(
+        ["bash", "-c", stubs + setup + "\n" + absence, "fixture", "absent", ""],
+        cwd=fixture, capture_output=True, text=True, timeout=5, env={},
+    )
+assert precheck("lookup_status=2").returncode == 0
+assert precheck("lookup_status=1").returncode == 1
+assert precheck('getent() { [[ "$*" == "group control" ]] || return 2; }').returncode == 1
+(fixture / "sandbox.new").symlink_to("missing")
+assert precheck("lookup_status=2").returncode == 1
+(fixture / ".runner").write_text("dummy")
+for directory in ("state", "evidence", "dropin"):
+    (fixture / directory).mkdir()
+
+def recover(action, status, present=False, failure=""):
+    result = subprocess.run(
+        ["bash", "-c", stubs + handler + action, "fixture", "." if present else "absent", failure],
+        cwd=fixture, capture_output=True, text=True, timeout=5, env={},
+    )
+    assert result.returncode == status, (action, result)
+    assert ("Preparation recovery failed:" in result.stderr) == bool(failure), result
+    return result.stdout.splitlines(), result.stderr
+
+armed = "cleanup_armed=true\n"
+reviewed = ["token", "flock -u 9", "start cleanup"]
+assert recover(armed + "exit 9", 9, True)[0] == reviewed
+assert recover(armed + "value=$(false)", 1, True)[0] == reviewed
+assert recover(armed + "exit 10", 10, True, "start cleanup")[0] == reviewed
+assert recover(armed + "configured=true; exit 11", 11)[0] == reviewed
+assert recover(armed + "kill -TERM $$", 143)[0] == reviewed
+assert recover(armed + disarm, 0, True)[0] == ["token"]
+
+# Run the actual rollback, including every removal, with only shell stubs available.
+clean = [
+    "token", "stop cleanup", "userdel job", "userdel control", "groupdel work",
+    "groupdel job", "groupdel control", "rm /home/control", "rm sandbox.new",
+    "rmdir evidence", "disable cleanup", "rm gate", "rmdir dropin", "daemon-reload",
+    "rm state/restart-shared-runner", "rmdir state", "enable shared", "restart shared",
+]
+assert recover("exit 7", 7)[0] == clean[:-2]
+assert recover(armed + "exit 8", 8)[0] == clean
+assert recover(armed + "lookup_status=2; exit 8", 8)[0] == clean[:2] + clean[7:]
+for action, diagnostic in (("lookup_status=1", "cannot inspect account"), ("kill_status=2", "pkill job")):
+    calls, errors = recover(armed + action + "; exit 12", 12, failure=action)
+    assert diagnostic in errors and "restart withheld" in errors and "restart shared" not in calls
+for failure in clean:
+    calls, errors = recover(armed + "exit 42", 42, failure=failure)
+    assert failure in calls and set(calls) <= set(clean), (failure, calls)
+    if failure != "restart shared":
+        assert "restart shared" not in calls and "restart withheld" in errors, (failure, calls)
+    if clean.index(failure) < clean.index("rm state/restart-shared-runner"):
+        assert "rm state/restart-shared-runner" not in calls, (failure, calls)
+    if failure == "rm /home/control":
+        assert "rm sandbox.new" in calls and "rm gate" not in calls
+PY
 rm -rf "$TOKEN_STREAM_FIXTURE"
 trap - EXIT HUP INT TERM
 
@@ -554,6 +735,21 @@ if bash "$ARGUMENT_FIXTURE/validate.sh" \
   echo "The finalizer must require an explicit operator SSH identity." >&2
   exit 1
 fi
+awk '
+  /^python3 - "\$LOCAL_ATTESTATION_OUTPUT" <</ { capture = 1; next }
+  capture && $0 == "PY" { exit }
+  capture { print }
+' "$FINALIZER" > "$ARGUMENT_FIXTURE/validate-output.py"
+physical=$(cd "$ARGUMENT_FIXTURE" && pwd -P)
+ln -s "$physical" "$physical/link"
+python3 "$physical/validate-output.py" "$physical/new.json"
+test ! -e "$physical/new.json"
+for invalid in missing/new.json link/new.json validate-output.py; do
+  if python3 "$physical/validate-output.py" "$physical/$invalid" 2>/dev/null; then
+    echo "Expected local attestation path rejection: $invalid" >&2
+    exit 1
+  fi
+done
 rm -rf "$ARGUMENT_FIXTURE"
 trap - EXIT HUP INT TERM
 
@@ -691,7 +887,7 @@ grep -Fq 'LOCK_FILE=/run/lock/agi-libkrun-lifecycle.lock' "$CLEANUP"
 grep -Fq 'DEFAULT_LIFECYCLE_LOCK=/run/lock/agi-libkrun-lifecycle.lock' "$ATTESTER"
 grep -Fq 'flock -w 30 9' "$PREPARE" "$CLEANUP"
 grep -Fq '"$ATTEST_FLOCK" -w 30 9' "$ATTESTER"
-test "$(grep -Fc 'flock -u 9' "$PREPARE")" -eq 2
+test "$(grep -Fc 'flock -u 9' "$PREPARE")" -eq 1
 if command -v flock >/dev/null 2>&1; then
   LOCK_FIXTURE=$(mktemp "${TMPDIR:-/tmp}/agi-cleanup-lock.XXXXXXXX")
   exec 8>"$LOCK_FIXTURE"

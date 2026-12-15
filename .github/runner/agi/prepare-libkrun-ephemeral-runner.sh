@@ -65,18 +65,27 @@ if [[ "$#" -ne 10 || "$TOKEN_FILE" != "$EXPECTED_TOKEN_FILE" || ! -s "$TOKEN_FIL
     '  <workflow-sha256> <test-scope-sha256> <runner-group-id>' >&2
   exit 1
 fi
-if [[ "$(stat -c %u "$TOKEN_FILE")" != 0 || "$(stat -c %a "$TOKEN_FILE")" != 600 ]]; then
-  echo "The registration-token file must be a root-owned regular file with mode 0600." >&2
+TOKEN_STAT_FORMAT='%u:%g:%a:%h:%d:%i'
+TOKEN_FILE_ID=$(stat -c "$TOKEN_STAT_FORMAT" -- "$TOKEN_FILE")
+if [[ "$TOKEN_FILE_ID" != 0:0:600:1:* ]]; then
+  echo "The registration-token file must be root:root, mode 0600, with one link." >&2
   exit 1
 fi
 
 cleanup_token() {
-  if [[ -e "$TOKEN_FILE" ]]; then
-    shred --remove "$TOKEN_FILE" 2>/dev/null || rm -f "$TOKEN_FILE"
+  local status=0
+  if [[ -e "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
+    if [[ -L "$TOKEN_FILE" || "$(stat -c "$TOKEN_STAT_FORMAT" -- "$TOKEN_FILE")" != "$TOKEN_FILE_ID" ]]; then
+      echo "Refusing to remove a substituted registration-token file." >&2
+      status=1
+    else
+      shred --remove "$TOKEN_FILE" 2>/dev/null || rm -f "$TOKEN_FILE" || status=1
+    fi
   fi
   if [[ -n "$DOWNLOAD_DIR" && -d "$DOWNLOAD_DIR" ]]; then
-    rm -rf --one-file-system "$DOWNLOAD_DIR"
+    rm -rf --one-file-system "$DOWNLOAD_DIR" || status=1
   fi
+  return "$status"
 }
 trap cleanup_token EXIT
 
@@ -263,11 +272,34 @@ if [[ "$(dpkg --print-architecture)" != arm64 ]]; then
   echo "Expected arm64 architecture." >&2
   exit 1
 fi
-if systemctl is-active --quiet "$SERVICE" \
-  || id "$RUNNER_USER" >/dev/null 2>&1 \
-  || id "$JOB_USER" >/dev/null 2>&1 \
-  || getent group "$WORK_GROUP" >/dev/null \
-  || [[ -e "$INSTALL_DIR" || -e "$ATTESTER" || -e "$ADMISSION_CONFIG" ]]; then
+# BEGIN_PREPARATION_ABSENCE
+# Rollback must never remove accounts or files left by a previous attempt.
+require_absent() {
+  if getent "$1" "$2" >/dev/null; then
+    echo "Existing $1 entry for $2; refusing preparation." >&2
+    exit 1
+  elif [[ $? -ne 2 ]]; then
+    echo "Cannot establish absence of $1 entry for $2." >&2
+    exit 1
+  fi
+}
+for account in "$RUNNER_USER" "$JOB_USER"; do
+  require_absent passwd "$account"
+done
+for group in "$RUNNER_GROUP" "$JOB_GROUP" "$WORK_GROUP"; do
+  require_absent group "$group"
+done
+for path in "$INSTALL_DIR" "/home/$RUNNER_USER" "$STATE_DIR" "$ATTESTER" \
+  "$ADMISSION_CONFIG" "$ADMISSION_HOOK" "$CLEANUP_HELPER" "$COMMAND_GUARD" \
+  "$JOB_SANDBOX" "$JOB_SANDBOX.new" "$SHARED_DROPIN" \
+  "/etc/systemd/system/$SERVICE" "/etc/systemd/system/$CLEANUP_SERVICE"; do
+  if [[ -e "$path" || -L "$path" ]]; then
+    echo "Existing ephemeral runner path: $path; run the reviewed cleanup first." >&2
+    exit 1
+  fi
+done
+# END_PREPARATION_ABSENCE
+if systemctl is-active --quiet "$SERVICE"; then
   echo "Ephemeral runner state already exists; run the reviewed cleanup first." >&2
   exit 1
 fi
@@ -290,47 +322,114 @@ if [[ "$shared_listener_count" -ne 1 ]]; then
   exit 1
 fi
 
+# BEGIN_PREPARATION_RECOVERY
+# EXIT also covers explicit validation exits. Only the parent owns rollback.
+cleanup_armed=false
+configured=false
+interrupted=false
+rollback_failed=false
+
+rollback_error() {
+  rollback_failed=true
+  printf 'Preparation recovery failed: %s\n' "$*" >&2
+}
+
+rollback_step() {
+  "$@" || rollback_error "$@"
+}
+
+rollback_if_safe() {
+  if [[ "$rollback_failed" == false ]]; then
+    rollback_step "$@"
+  fi
+}
+
 early_rollback() {
-  local rc=${1:-1}
-  trap - ERR HUP INT TERM
-  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
-  systemctl stop "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
-  systemctl disable "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
-  rm -f \
-    "/etc/systemd/system/$SERVICE" \
-    "/etc/systemd/system/$CLEANUP_SERVICE" \
-    "$CLEANUP_HELPER" \
-    "$ATTESTER" \
-    "$ADMISSION_HOOK" \
-    "$ADMISSION_CONFIG" \
-    "$COMMAND_GUARD" \
-    "$JOB_SANDBOX" \
-    "$SHARED_DROPIN"
-  rmdir "$SHARED_DROPIN_DIR" >/dev/null 2>&1 || true
-  rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"
-  if id "$JOB_USER" >/dev/null 2>&1; then
-    pkill -KILL -u "$JOB_USER" >/dev/null 2>&1 || true
-    userdel "$JOB_USER" >/dev/null 2>&1 || true
+  local rc=$1 unit state account group cleanup_loaded=false
+  # A unit or account may not have been created yet. Only confirmed absence is benign.
+  for unit in "$SERVICE" "$CLEANUP_SERVICE"; do
+    if ! state=$(systemctl show --property=LoadState --value "$unit"); then
+      rollback_error "cannot inspect $unit"
+    elif [[ "$state" == loaded ]]; then
+      rollback_step systemctl stop "$unit"
+      if [[ "$unit" == "$CLEANUP_SERVICE" ]]; then
+        cleanup_loaded=true
+      fi
+    elif [[ "$state" != not-found ]]; then
+      rollback_error "unexpected unit state for $unit: $state"
+    fi
+  done
+
+  for account in "$JOB_USER" "$RUNNER_USER"; do
+    if getent passwd "$account" >/dev/null; then
+      pkill -KILL -u "$account" || [[ $? -eq 1 ]] || rollback_error "pkill $account"
+      rollback_step userdel "$account"
+    else
+      [[ $? -eq 2 ]] || rollback_error "cannot inspect account $account"
+    fi
+  done
+  for group in "$WORK_GROUP" "$JOB_GROUP" "$RUNNER_GROUP"; do
+    if getent group "$group" >/dev/null; then
+      rollback_step groupdel "$group"
+    else
+      [[ $? -eq 2 ]] || rollback_error "cannot inspect group $group"
+    fi
+  done
+
+  # Keep the recovery gate and state intact on incomplete teardown.
+  if [[ "$rollback_failed" == false ]]; then
+    rollback_step rm -rf --one-file-system "$INSTALL_DIR" "/home/${RUNNER_USER:?}"
+    rollback_step rm -f "/etc/systemd/system/$SERVICE" "$ADMISSION_HOOK" \
+      "$ADMISSION_CONFIG" "$COMMAND_GUARD" "$JOB_SANDBOX" "$JOB_SANDBOX.new"
   fi
-  if id "$RUNNER_USER" >/dev/null 2>&1; then
-    pkill -KILL -u "$RUNNER_USER" >/dev/null 2>&1 || true
-    userdel "$RUNNER_USER" >/dev/null 2>&1 || true
+  if [[ -e "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" ]]; then
+    rollback_if_safe rmdir "$EVIDENCE_ROOT"
   fi
-  groupdel "$WORK_GROUP" >/dev/null 2>&1 || true
-  groupdel "$JOB_GROUP" >/dev/null 2>&1 || true
-  groupdel "$RUNNER_GROUP" >/dev/null 2>&1 || true
-  rm -rf --one-file-system "$STATE_DIR"
-  rmdir "$EVIDENCE_ROOT" >/dev/null 2>&1 || true
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  systemctl reset-failed "$SERVICE" "$CLEANUP_SERVICE" >/dev/null 2>&1 || true
-  systemctl enable "$SHARED_SERVICE" >/dev/null 2>&1 || true
-  systemctl restart "$SHARED_SERVICE" >/dev/null 2>&1 || true
+  if [[ "$cleanup_loaded" == true ]]; then
+    rollback_if_safe systemctl disable "$CLEANUP_SERVICE"
+  fi
+  rollback_if_safe rm -f "$ATTESTER" "$CLEANUP_HELPER" "/etc/systemd/system/$CLEANUP_SERVICE" "$SHARED_DROPIN"
+  if [[ -d "$SHARED_DROPIN_DIR" ]]; then
+    rollback_if_safe rmdir --ignore-fail-on-non-empty "$SHARED_DROPIN_DIR"
+  fi
+  rollback_if_safe systemctl daemon-reload
+  if [[ -L "$STATE_DIR" ]]; then
+    rollback_error "refusing symlinked state directory"
+  elif [[ -d "$STATE_DIR" ]]; then
+    rollback_if_safe rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" "$STATE_DIR/restart-shared-runner"
+    rollback_if_safe rmdir "$STATE_DIR"
+  fi
+  if [[ "$cleanup_armed" == true ]]; then
+    rollback_if_safe systemctl enable "$SHARED_SERVICE"
+  fi
+  if [[ "$rollback_failed" == true ]]; then
+    echo "Early rollback incomplete; shared restart withheld. Preserve state and journals for review." >&2
+  elif [[ "$cleanup_armed" == true ]]; then
+    rollback_step systemctl restart "$SHARED_SERVICE"
+  fi
   exit "$rc"
 }
-trap 'early_rollback $?' ERR
-trap 'early_rollback 129' HUP
-trap 'early_rollback 130' INT
-trap 'early_rollback 143' TERM
+
+recover_preparation() {
+  local rc=$?
+  trap - EXIT HUP INT TERM
+  ((rc != 0)) || rc=1
+  cleanup_token || rollback_error "token or download cleanup"
+  # Only the reviewed cleanup service takes over the lifecycle lock.
+  if [[ "$cleanup_armed" == true && ( "$interrupted" == true || "$configured" == true \
+    || ( -f "$INSTALL_DIR/.runner" && ! -L "$INSTALL_DIR/.runner" ) ) ]]; then
+    flock -u 9 || rollback_error "unlock lifecycle lock"
+    exec 9>&-
+    systemctl start "$CLEANUP_SERVICE" || rollback_error "reviewed runner cleanup"
+    exit "$rc"
+  fi
+  early_rollback "$rc"
+}
+trap recover_preparation EXIT
+trap 'interrupted=true; exit 129' HUP
+trap 'interrupted=true; exit 130' INT
+trap 'interrupted=true; exit 143' TERM
+# END_PREPARATION_RECOVERY
 
 install -d -m 0755 -o root -g root /usr/local/libexec
 install -m 0755 -o root -g root \
@@ -370,29 +469,7 @@ install -d -m 0711 -o root -g root "$STATE_DIR"
 touch "$STATE_DIR/restart-shared-runner"
 chown root:root "$STATE_DIR/restart-shared-runner"
 chmod 0600 "$STATE_DIR/restart-shared-runner"
-on_error() {
-  local rc=$?
-  trap - ERR HUP INT TERM
-  flock -u 9 >/dev/null 2>&1 || true
-  exec 9>&-
-  if [[ ! -f "$INSTALL_DIR/.runner" || -L "$INSTALL_DIR/.runner" ]]; then
-    early_rollback "$rc"
-  fi
-  systemctl start "$CLEANUP_SERVICE" || true
-  exit "$rc"
-}
-on_signal() {
-  local signal_number=$1
-  trap - ERR HUP INT TERM
-  flock -u 9 >/dev/null 2>&1 || true
-  exec 9>&-
-  systemctl start "$CLEANUP_SERVICE" || true
-  exit "$((128 + signal_number))"
-}
-trap on_error ERR
-trap 'on_signal 1' HUP
-trap 'on_signal 2' INT
-trap 'on_signal 15' TERM
+cleanup_armed=true
 
 systemctl stop "$SHARED_SERVICE"
 
@@ -469,25 +546,45 @@ chmod -R u=rwX,go= "$INSTALL_DIR"
 chmod 0711 "$INSTALL_DIR"
 install -d -m 0750 -o "$RUNNER_USER" -g "$RUNNER_GROUP" "$INSTALL_DIR/_work"
 
-REGISTRATION_TOKEN=$(< "$TOKEN_FILE")
-if [[ "${#REGISTRATION_TOKEN}" -lt 20 || "${#REGISTRATION_TOKEN}" -gt 1023 \
-  || "$REGISTRATION_TOKEN" =~ [[:space:]] ]]; then
-  echo "The organization runner registration token is malformed." >&2
-  exit 1
-fi
-/usr/sbin/runuser \
-  --user "$RUNNER_USER" \
-  --group "$RUNNER_GROUP" \
-  --supp-group "$WORK_GROUP" \
-  -- \
-  /usr/bin/env -i \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    HOME="/home/$RUNNER_USER" \
-    USER="$RUNNER_USER" \
-    LOGNAME="$RUNNER_USER" \
-    SHELL=/usr/sbin/nologin \
-    ACTIONS_RUNNER_INPUT_TOKEN="$REGISTRATION_TOKEN" \
-    "$INSTALL_DIR/config.sh" \
+# BEGIN_RUNNER_CONFIGURATION
+verify_token_descriptor() {
+  # Check the opened descriptor, not just the path validated before preparation.
+  if [[ ! -f /proc/self/fd/0 \
+    || "$(stat -Lc "$TOKEN_STAT_FORMAT" /proc/self/fd/0)" != "$TOKEN_FILE_ID" ]]; then
+    echo "The registration-token input changed before configuration." >&2
+    return 1
+  fi
+}
+
+configure_runner() {
+  verify_token_descriptor || return 1
+  /usr/sbin/runuser \
+    --user "$RUNNER_USER" \
+    --group "$RUNNER_GROUP" \
+    --supp-group "$WORK_GROUP" \
+    -- \
+    /usr/bin/env -i /usr/bin/python3 -I -S -c '
+import os
+import sys
+
+user, config = sys.argv[1:3]
+token = sys.stdin.buffer.read(1024)
+if not 20 <= len(token) <= 1023 or any(b < 0x21 or b > 0x7e for b in token):
+    raise SystemExit("The organization runner registration token is malformed.")
+
+# Only config.sh receives the token in its environment. Do not pass the file on.
+with open(os.devnull, "rb") as empty:
+    os.dup2(empty.fileno(), 0)
+os.chdir(os.path.dirname(config))
+os.execve(config, sys.argv[2:], {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/home/" + user,
+    "USER": user,
+    "LOGNAME": user,
+    "SHELL": "/usr/sbin/nologin",
+    "ACTIONS_RUNNER_INPUT_TOKEN": token.decode("ascii"),
+})
+' "$RUNNER_USER" "$INSTALL_DIR/config.sh" \
       --unattended \
       --ephemeral \
       --disableupdate \
@@ -497,7 +594,14 @@ fi
       --name "$EPHEMERAL_NAME" \
       --labels "$EPHEMERAL_LABEL" \
       --work _work
-unset REGISTRATION_TOKEN
+}
+if [[ ! -f "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
+  echo "The registration-token file is unavailable." >&2
+  exit 1
+fi
+configure_runner < "$TOKEN_FILE" 9>&-
+configured=true
+# END_RUNNER_CONFIGURATION
 cleanup_token
 TOKEN_FILE=
 
@@ -835,7 +939,6 @@ if [[ "$listener_count" -ne 1 ]]; then
 fi
 
 systemctl --no-pager --full status "$SERVICE"
-trap - ERR HUP INT TERM
 echo "ephemeral_runner_status=ready"
 echo "runner_name=$EPHEMERAL_NAME"
 echo "runner_label=$EPHEMERAL_LABEL"
@@ -846,3 +949,5 @@ echo "host_identity_digest=$HOST_IDENTITY_DIGEST"
 echo "source_cleanup_certificate_anchor=$SOURCE_CERTIFICATE_ANCHOR"
 echo "enrollment_receipt_path=$ENROLLMENT_RECEIPT"
 echo "enrollment_receipt_sha256=$ENROLLMENT_RECEIPT_SHA256"
+trap cleanup_token EXIT
+trap - HUP INT TERM

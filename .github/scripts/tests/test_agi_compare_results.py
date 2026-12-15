@@ -838,6 +838,14 @@ class AgiCompareResultsTests(unittest.TestCase):
                 ):
                     comparator.load_json(path, "input")
 
+    def test_readback_rejects_changed_content_even_with_unchanged_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            path = Path(directory_name) / "input.json"
+            path.write_bytes(b"{}")
+            with mock.patch.object(comparator.os, "pread", return_value=b"[]"):
+                with self.assertRaisesRegex(comparator.ComparisonError, "changed"):
+                    comparator.load_json(path, "input")
+
     def test_load_json_rejects_concurrent_in_place_mutation(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"

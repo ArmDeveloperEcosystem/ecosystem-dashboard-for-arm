@@ -275,6 +275,7 @@ def _read_regular_file(path: Path, label: str, maximum: int) -> bytes:
             chunks.append(chunk)
             remaining -= len(chunk)
         raw = b"".join(chunks)
+        _contract(comparator.verify_readback, descriptor, raw, label)
         after = os.fstat(descriptor)
         if len(raw) > maximum or len(raw) != opened.st_size:
             raise FinalizationError(f"{label} changed size while being read")

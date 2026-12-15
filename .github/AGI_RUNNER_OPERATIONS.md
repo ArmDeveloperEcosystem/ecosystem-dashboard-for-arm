@@ -100,7 +100,12 @@ that the repository and workflow restrictions are correct.
 ## Trusted Workstation And Dispatch
 
 Use one trusted shell and a private directory for every local anchor. Never
-store a registration token in this directory.
+store a registration token in this directory. Resolve the physical temporary
+directory before dispatch: macOS commonly aliases `/tmp` and `/var`.
+The token lease, acknowledgment and private preparation log below must use
+the same approved non-root login as `AGI_HOST`. If your site requires a separate
+administrator for promotion or preparation, stop before dispatch and arrange
+a reviewed handoff. Do not share accounts or relax file permissions.
 
 ```bash
 set -euo pipefail
@@ -108,7 +113,9 @@ umask 077
 export REPOSITORY=ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
 export AGI_HOST=github-runner-operator@10.118.46.33
 export AGI_KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts"
-export TRUST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agi-libkrun.XXXXXXXX")"
+TEMP_ROOT=$(cd -- "${TMPDIR:-/tmp}" && pwd -P)
+TRUST_DIR=$(mktemp -d "${TEMP_ROOT%/}/agi-libkrun.XXXXXXXX")
+export TRUST_DIR
 chmod 0700 "$TRUST_DIR"
 
 gh auth status
@@ -710,7 +717,7 @@ export SOURCE_CLEANUP_CERTIFICATE_SHA256=$(operator_field \
 test "$(operator_field "$FINALIZATION_RECEIPT" expected_bundle_sha256)" = \
   "$EXPECTED_BUNDLE_SHA256"
 
-OUTPUT_PARENT=$(mktemp -d "${TMPDIR:-/tmp}/agi-final.XXXXXXXX")
+OUTPUT_PARENT=$(mktemp -d "${TEMP_ROOT%/}/agi-final.XXXXXXXX")
 chmod 0700 "$OUTPUT_PARENT"
 OUTPUT_DIRECTORY="$OUTPUT_PARENT/evidence"
 
@@ -763,8 +770,10 @@ into dashboard result data or use them to change an Arm compatibility claim.
   service logs, and do not delete accounts, files, registrations, or evidence
   by hand. Repair through a separately reviewed cleanup change.
 - **Finalizer failure:** preserve all local and remote anchors. Do not rerun
-  preparation. Correct access or input provenance and rerun only the finalizer
-  within its evidence-age limit. Retain the exact digest-bound sudoers rule
+  preparation. Only retry finalization if neither the local nor remote attestation
+  was written and all original inputs are still valid. Otherwise stop for
+  reviewed recovery; never overwrite an attestation or reset a failed service
+  to make a check pass. Retain the exact digest-bound sudoers rule
   until a finalization or cleanup-only receipt validates; remove it immediately
   afterward.
 - **Any identity, receipt, or digest mismatch:** stop. Never edit evidence or a

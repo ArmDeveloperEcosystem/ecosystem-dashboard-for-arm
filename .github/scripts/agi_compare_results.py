@@ -393,6 +393,19 @@ def parse_json_bytes(raw: bytes, label: str) -> object:
     return payload
 
 
+def verify_readback(descriptor: int, raw: bytes | bytearray, label: str) -> None:
+    # Same-size rewrites on tmpfs can share both timestamps with the original.
+    offset = 0
+    while offset < len(raw):
+        try:
+            chunk = os.pread(descriptor, min(65_536, len(raw) - offset), offset)
+        except OSError as error:
+            raise ComparisonError(f"cannot recheck {label}") from error
+        if not chunk or chunk != raw[offset : offset + len(chunk)]:
+            raise ComparisonError(f"{label} changed while it was being read")
+        offset += len(chunk)
+
+
 def load_json(path: Path, label: str) -> object:
     raw_path = os.fspath(path)
     if not raw_path or "\x00" in raw_path:
@@ -458,6 +471,7 @@ def load_json(path: Path, label: str) -> object:
                 break
             raw.extend(chunk)
 
+        verify_readback(descriptor, raw, label)
         final_opened_status = os.fstat(descriptor)
         try:
             final_path_status = os.lstat(path)
