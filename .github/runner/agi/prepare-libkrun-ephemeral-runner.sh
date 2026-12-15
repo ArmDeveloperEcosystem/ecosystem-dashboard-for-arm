@@ -72,6 +72,7 @@ if [[ "$TOKEN_FILE_ID" != 0:0:600:1:* ]]; then
   exit 1
 fi
 
+# BEGIN_PREPARATION_TOKEN_CLEANUP
 cleanup_token() {
   local status=0
   if [[ -e "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
@@ -87,6 +88,7 @@ cleanup_token() {
   fi
   return "$status"
 }
+# END_PREPARATION_TOKEN_CLEANUP
 trap cleanup_token EXIT
 
 if [[ ! "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
@@ -188,6 +190,7 @@ reviewed_paths=(
   .github/runner/agi/stage-libkrun-registration-token.py
   .github/runner/agi/cohort-manifest.schema.json
   .github/runner/agi/cohorts/canary-001.yml
+  .github/runner/agi/test-libkrun-runner-recovery.sh
   .github/runner/agi/test-libkrun-runner-startup.sh
   .github/runner/agi/test-libkrun-sandbox-capabilities.sh
   .github/runner/agi/test-libkrun-systemd-namespace.sh
@@ -326,7 +329,9 @@ fi
 # BEGIN_PREPARATION_RECOVERY
 # EXIT also covers explicit validation exits. Only the parent owns rollback.
 cleanup_armed=false
+registration_attempted=false
 configured=false
+listener_starting=false
 interrupted=false
 rollback_failed=false
 
@@ -345,8 +350,21 @@ rollback_if_safe() {
   fi
 }
 
+stop_unconfirmed_listener() {
+  if [[ "$listener_starting" == true ]]; then
+    rollback_step systemctl stop "$SERVICE"
+  fi
+}
+
 early_rollback() {
   local rc=$1 unit state account group cleanup_loaded=false
+  if [[ -L "$STATE_DIR" || ( -e "$STATE_DIR" && ! -d "$STATE_DIR" ) \
+    || ( "$cleanup_armed" == true && ! -d "$STATE_DIR" ) \
+    || -e "$STATE_DIR/registration-pending" || -L "$STATE_DIR/registration-pending" \
+    || -e "$STATE_DIR/restart-shared-runner" || -L "$STATE_DIR/restart-shared-runner" ]]; then
+    rollback_error "unexpected preparation state path; shared restart withheld"
+    exit "$rc"
+  fi
   # A unit or account may not have been created yet. Only confirmed absence is benign.
   for unit in "$SERVICE" "$CLEANUP_SERVICE"; do
     if ! state=$(systemctl show --property=LoadState --value "$unit"); then
@@ -386,11 +404,12 @@ early_rollback() {
   if [[ -e "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" ]]; then
     rollback_if_safe rmdir "$EVIDENCE_ROOT"
   fi
-  if [[ -L "$STATE_DIR" ]]; then
-    rollback_error "refusing symlinked state directory"
-  elif [[ -d "$STATE_DIR" ]]; then
-    rollback_if_safe rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" "$STATE_DIR/restart-shared-runner"
+  if [[ -d "$STATE_DIR" && ! -L "$STATE_DIR" ]]; then
+    rollback_if_safe rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" \
+      "$STATE_DIR/before-registration" "$STATE_DIR/restart-shared-runner"
     rollback_if_safe rmdir "$STATE_DIR"
+  elif [[ -e "$STATE_DIR" || -L "$STATE_DIR" || "$cleanup_armed" == true ]]; then
+    rollback_error "preparation state path changed during rollback"
   fi
   if [[ "$cleanup_loaded" == true ]]; then
     rollback_if_safe systemctl disable "$CLEANUP_SERVICE"
@@ -415,13 +434,34 @@ recover_preparation() {
   local rc=$?
   trap - EXIT HUP INT TERM
   ((rc != 0)) || rc=1
-  cleanup_token || rollback_error "token or download cleanup"
-  # Only the reviewed cleanup service takes over the lifecycle lock.
-  if [[ "$cleanup_armed" == true && ( "$interrupted" == true || "$configured" == true \
-    || ( -f "$INSTALL_DIR/.runner" && ! -L "$INSTALL_DIR/.runner" ) ) ]]; then
-    flock -u 9 || rollback_error "unlock lifecycle lock"
+  if ! cleanup_token; then
+    rollback_error "token or download cleanup; shared restart withheld for owner review"
+    stop_unconfirmed_listener
+    exit "$rc"
+  fi
+  # A failed client may already have registered, even without local metadata.
+  # Stop a possible listener while we still own the lock; ExecStopPost may
+  # enqueue cleanup, but cannot authorize it without the readiness marker.
+  if [[ "$registration_attempted" == true && ( "$listener_starting" == false \
+    || ! -f "$STATE_DIR/restart-shared-runner" || -L "$STATE_DIR/restart-shared-runner" \
+    || -e "$STATE_DIR/registration-pending" || -L "$STATE_DIR/registration-pending" ) ]]; then
+    echo "Registration attempted; shared restart withheld. Preserve state for owner review." >&2
+    stop_unconfirmed_listener
+    exit "$rc"
+  fi
+  # Only the reviewed service can validate readiness and perform teardown.
+  if [[ "$cleanup_armed" == true && ( "$configured" == true \
+    || -e "$INSTALL_DIR/.runner" || -L "$INSTALL_DIR/.runner" \
+    || ( "$interrupted" == true && ! -f "$STATE_DIR/before-registration" ) ) ]]; then
+    if ! flock -u 9; then
+      rollback_error "unlock lifecycle lock"
+      stop_unconfirmed_listener
+      exit "$rc"
+    fi
     exec 9>&-
-    systemctl start "$CLEANUP_SERVICE" || rollback_error "reviewed runner cleanup"
+    if ! systemctl start "$CLEANUP_SERVICE"; then
+      rollback_error "reviewed runner cleanup; preserve state for owner review"
+    fi
     exit "$rc"
   fi
   early_rollback "$rc"
@@ -447,7 +487,6 @@ cat > "/etc/systemd/system/$CLEANUP_SERVICE" <<EOF
 Description=Cleanup one-job Arm AGI libkrun runner
 After=local-fs.target
 Before=$SHARED_SERVICE
-ConditionPathExists=$STATE_DIR
 
 [Service]
 Type=oneshot
@@ -467,9 +506,7 @@ systemctl daemon-reload
 systemctl enable "$CLEANUP_SERVICE"
 
 install -d -m 0711 -o root -g root "$STATE_DIR"
-touch "$STATE_DIR/restart-shared-runner"
-chown root:root "$STATE_DIR/restart-shared-runner"
-chmod 0600 "$STATE_DIR/restart-shared-runner"
+install -m 0600 -o root -g root /dev/null "$STATE_DIR/before-registration"
 cleanup_armed=true
 
 systemctl stop "$SHARED_SERVICE"
@@ -559,6 +596,15 @@ verify_token_descriptor() {
 
 configure_runner() {
   verify_token_descriptor || return 1
+  # BEGIN_REGISTRATION_ATTEMPT
+  if [[ -e "$STATE_DIR/registration-pending" || -L "$STATE_DIR/registration-pending" \
+    || -e "$STATE_DIR/restart-shared-runner" || -L "$STATE_DIR/restart-shared-runner" ]]; then
+    echo "Unexpected registration state; refusing configuration." >&2
+    return 1
+  fi
+  registration_attempted=true
+  mv -T "$STATE_DIR/before-registration" "$STATE_DIR/registration-pending" 0<&-
+  # END_REGISTRATION_ATTEMPT
   /usr/sbin/runuser \
     --user "$RUNNER_USER" \
     --group "$RUNNER_GROUP" \
@@ -605,6 +651,7 @@ configured=true
 # END_RUNNER_CONFIGURATION
 cleanup_token
 TOKEN_FILE=
+DOWNLOAD_DIR=
 
 chmod 0600 \
   "$INSTALL_DIR/.runner" \
@@ -925,6 +972,7 @@ EOF
 
 systemd-analyze verify "/etc/systemd/system/$SERVICE"
 systemctl daemon-reload
+listener_starting=true
 systemctl start "$SERVICE"
 sleep 3
 
@@ -950,5 +998,12 @@ echo "host_identity_digest=$HOST_IDENTITY_DIGEST"
 echo "source_cleanup_certificate_anchor=$SOURCE_CERTIFICATE_ANCHOR"
 echo "enrollment_receipt_path=$ENROLLMENT_RECEIPT"
 echo "enrollment_receipt_sha256=$ENROLLMENT_RECEIPT_SHA256"
+# Publish restart permission last, under the lifecycle lock. A queued cleanup
+# must not treat a partial enrollment or a failed readiness report as success.
+if [[ -e "$STATE_DIR/restart-shared-runner" || -L "$STATE_DIR/restart-shared-runner" ]]; then
+  echo "Refusing to overwrite the shared restart marker." >&2
+  exit 1
+fi
+mv -T "$STATE_DIR/registration-pending" "$STATE_DIR/restart-shared-runner"
 trap cleanup_token EXIT
 trap - HUP INT TERM

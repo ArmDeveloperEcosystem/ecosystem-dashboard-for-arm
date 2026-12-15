@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -26,7 +27,6 @@ AGI_WORKFLOW_DIGEST = "5" * 64
 TEST_SCOPE_DIGEST = "2" * 64
 MANIFEST_DIGEST = "3" * 64
 CLEANUP_DIGEST = "4" * 64
-AGI_EVIDENCE_DIGEST = "ab" * 32
 UBUNTU_RUN_ID = "48668779268"
 UBUNTU_RUN_ATTEMPT = "1"
 UBUNTU_JOB_NAME = "ubuntu-test-libkrun"
@@ -59,7 +59,6 @@ TRUSTED_EXPECTATIONS = {
     "evidence_not_before": EVIDENCE_NOT_BEFORE,
     "evidence_not_after": EVIDENCE_NOT_AFTER,
     "expected_cleanup_certificate_sha256": CLEANUP_DIGEST,
-    "expected_agi_evidence_sha256": AGI_EVIDENCE_DIGEST,
     "approved_os_delta_reasons": (APPROVED_DELTA_REASON,),
 }
 
@@ -203,13 +202,30 @@ def bind_agi_runner(payload: dict[str, object]) -> None:
     }
 
 
+def canonical_bytes(payload: object) -> bytes:
+    return (
+        json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        + "\n"
+    ).encode("ascii")
+
+
+def expectations_for(sidecar: dict[str, object]) -> dict[str, object]:
+    return {
+        **TRUSTED_EXPECTATIONS,
+        "expected_agi_evidence_sha256": hashlib.sha256(canonical_bytes(sidecar)).hexdigest(),
+    }
+
+
 def compare(
     ubuntu: dict[str, object], agi: dict[str, object]
 ) -> dict[str, object]:
-    return comparator.compare_results(ubuntu, agi, **TRUSTED_EXPECTATIONS)
+    return comparator.compare_results(ubuntu, agi, **expectations_for(agi))
 
 
-def cli_arguments(ubuntu_path: Path, agi_path: Path, output_path: Path) -> list[str]:
+def cli_arguments(
+    ubuntu_path: Path, agi_path: Path, output_path: Path, *,
+    evidence_snapshot: bytes = json.dumps(agi_input()).encode("utf-8"),
+) -> list[str]:
     return [
         str(ubuntu_path),
         str(agi_path),
@@ -248,7 +264,7 @@ def cli_arguments(ubuntu_path: Path, agi_path: Path, output_path: Path) -> list[
         "--expected-cleanup-certificate-sha256",
         CLEANUP_DIGEST,
         "--expected-agi-evidence-sha256",
-        AGI_EVIDENCE_DIGEST,
+        hashlib.sha256(evidence_snapshot).hexdigest(),
         "--approved-os-delta-reason",
         APPROVED_DELTA_REASON,
     ]
@@ -300,7 +316,7 @@ class AgiCompareResultsTests(unittest.TestCase):
                     "run_attempt": AGI_RUN_ATTEMPT,
                     "job_name": AGI_JOB_NAME,
                     "workflow_digest": AGI_WORKFLOW_DIGEST,
-                    "evidence_sha256": AGI_EVIDENCE_DIGEST,
+                    "evidence_sha256": hashlib.sha256(canonical_bytes(agi_input())).hexdigest(),
                 },
                 "cleanup_certificate_sha256": CLEANUP_DIGEST,
                 "evidence_window": {
@@ -639,7 +655,7 @@ class AgiCompareResultsTests(unittest.TestCase):
         sidecar["result"]["run_id"] = UBUNTU_RUN_ID
         sidecar["result"]["run_attempt"] = UBUNTU_RUN_ATTEMPT
         bind_agi_runner(sidecar)
-        expectations = dict(TRUSTED_EXPECTATIONS)
+        expectations = expectations_for(sidecar)
         expectations["expected_agi_run_id"] = UBUNTU_RUN_ID
         expectations["expected_agi_run_attempt"] = UBUNTU_RUN_ATTEMPT
         expectations["expected_runner_name"] = sidecar["attestation"]["runner"][
@@ -661,7 +677,7 @@ class AgiCompareResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(comparator.ComparisonError, "Ubuntu job name"):
             compare(ubuntu, sidecar)
 
-        expectations = dict(TRUSTED_EXPECTATIONS)
+        expectations = expectations_for(agi_input())
         expectations["expected_agi_job_name"] = UBUNTU_JOB_NAME
         with self.assertRaisesRegex(comparator.ComparisonError, "job names.*distinct"):
             comparator.compare_results(
@@ -677,8 +693,8 @@ class AgiCompareResultsTests(unittest.TestCase):
             compare(ubuntu_input(), sidecar)
 
     def test_expected_agi_evidence_digest_must_be_lowercase_sha256(self) -> None:
-        expectations = dict(TRUSTED_EXPECTATIONS)
-        expectations["expected_agi_evidence_sha256"] = AGI_EVIDENCE_DIGEST.upper()
+        expectations = expectations_for(agi_input())
+        expectations["expected_agi_evidence_sha256"] = "AB" * 32
         with self.assertRaisesRegex(
             comparator.ComparisonError, "expected AGI evidence digest"
         ):
@@ -686,18 +702,26 @@ class AgiCompareResultsTests(unittest.TestCase):
                 ubuntu_input(), agi_input(), **expectations
             )
 
+    def test_agi_evidence_digest_binds_the_original_sidecar(self) -> None:
+        sidecar = agi_input()
+        expectations = expectations_for(sidecar)
+        sidecar["attestation"]["cpu"]["model_name"] = "Neoverse-V2"
+        with self.assertRaisesRegex(comparator.ComparisonError, "AGI evidence digest"):
+            comparator.compare_results(ubuntu_input(), sidecar, **expectations)
+
     def test_os_delta_requires_external_exact_reason_approval(self) -> None:
         deferred = package_result(
             decision="runtime_validation_not_automated", test6="skipped"
         )
-        expectations = dict(TRUSTED_EXPECTATIONS)
+        sidecar = agi_input(deferred, delta_status="approved")
+        expectations = expectations_for(sidecar)
         expectations["approved_os_delta_reasons"] = ()
         with self.assertRaisesRegex(
             comparator.ComparisonError, "externally approved allowlist"
         ):
             comparator.compare_results(
                 ubuntu_input(),
-                agi_input(deferred, delta_status="approved"),
+                sidecar,
                 **expectations,
             )
 
@@ -850,22 +874,35 @@ class AgiCompareResultsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
             path = Path(directory_name) / "input.json"
             path.write_text("{}", encoding="utf-8")
+            before = path.stat()
+            real_fstat, real_lstat = os.fstat, os.lstat
             real_read = comparator.os.read
             mutated = False
+
+            # Model a same-tick rewrite without mocking the descriptor readback.
+            def same_tick_stat(target: int | Path) -> os.stat_result:
+                current = real_fstat(target) if isinstance(target, int) else real_lstat(target)
+                return before if os.path.samestat(before, current) else current
 
             def mutating_read(descriptor: int, size: int) -> bytes:
                 nonlocal mutated
                 chunk = real_read(descriptor, size)
-                if not mutated:
-                    path.write_text("[]", encoding="utf-8")
+                if chunk and not mutated:
+                    with path.open("r+b") as stream:
+                        stream.write(b"[]")
                     mutated = True
                 return chunk
 
-            with mock.patch.object(comparator.os, "read", side_effect=mutating_read):
+            with (
+                mock.patch.object(comparator.os, "fstat", same_tick_stat),
+                mock.patch.object(comparator.os, "lstat", same_tick_stat),
+                mock.patch.object(comparator.os, "read", side_effect=mutating_read),
+            ):
                 with self.assertRaisesRegex(
                     comparator.ComparisonError, "changed while it was being read"
                 ):
                     comparator.load_json(path, "input")
+            self.assertEqual(b"[]", path.read_bytes())
 
     def test_load_json_rejects_concurrent_truncation(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
@@ -1056,6 +1093,31 @@ class AgiCompareResultsTests(unittest.TestCase):
             )
             error = json.loads(stderr.getvalue())
             self.assertEqual("invalid_input", error["error"]["code"])
+
+    def test_cli_digest_binds_exact_sidecar_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:
+            directory = Path(directory_name)
+            ubuntu_path = directory / "ubuntu.json"
+            agi_path = directory / "agi.json"
+            output_path = directory / "comparison.json"
+            ubuntu_path.write_bytes(canonical_bytes(ubuntu_input()))
+            snapshot = canonical_bytes(agi_input())
+            arguments = cli_arguments(
+                ubuntu_path, agi_path, output_path, evidence_snapshot=snapshot
+            )
+            agi_path.write_bytes(snapshot.rstrip(b"\n"))
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(2, comparator.main(arguments))
+            self.assertIn("AGI evidence digest", json.loads(stderr.getvalue())["error"]["message"])
+            self.assertFalse(output_path.exists())
+
+            agi_path.write_bytes(snapshot)
+            self.assertEqual(0, comparator.main(arguments))
+            self.assertEqual(
+                hashlib.sha256(snapshot).hexdigest(),
+                json.loads(output_path.read_bytes())["binding"]["agi"]["evidence_sha256"],
+            )
 
     def test_cli_preserves_existing_output_on_trust_binding_error(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory_name:

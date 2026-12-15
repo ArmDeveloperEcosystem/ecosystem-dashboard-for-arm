@@ -385,6 +385,22 @@ export TOKEN_LEASE_ID='<exact-random-lease-id-from-the-trusted-workstation>'
 TOKEN_STAGE_DIR=${TOKEN_STAGE%/registration-token}
 TOKEN_LEASE_FILE="/dev/shm/agi-libkrun-lease-$(id -u)-$TOKEN_LEASE_ID"
 TOKEN_ACK_FILE="$TOKEN_LEASE_FILE.promoted"
+ROOT_TOKEN=/run/agi-libkrun-registration-token
+ROOT_TOKEN_ID=
+promoted_token_matches() {
+  [[ "$ROOT_TOKEN_ID" == 0:0:600:1:* && -f "$ROOT_TOKEN" && ! -L "$ROOT_TOKEN" \
+    && "$(stat -c '%u:%g:%a:%h:%d:%i' -- "$ROOT_TOKEN")" == "$ROOT_TOKEN_ID" ]]
+}
+cleanup_promoted_token() {
+  if [[ ! -e "$ROOT_TOKEN" && ! -L "$ROOT_TOKEN" ]]; then
+    return 0
+  fi
+  if ! promoted_token_matches; then
+    echo "Unconfirmed root token identity; stop for owner review." >&2
+    return 1
+  fi
+  sudo rm -f -- "$ROOT_TOKEN"
+}
 cleanup_failed_promotion() {
   local original_status=$? cleanup_status=0
   rm -f -- "$TOKEN_ACK_FILE" || cleanup_status=1
@@ -394,7 +410,7 @@ cleanup_failed_promotion() {
     >/dev/null 2>&1; then
     cleanup_status=1
   fi
-  sudo rm -f -- /run/agi-libkrun-registration-token || cleanup_status=1
+  cleanup_promoted_token || cleanup_status=1
   trap - EXIT
   if ((cleanup_status != 0)); then
     echo "Token promotion cleanup did not complete successfully." >&2
@@ -413,11 +429,10 @@ test -f "$TOKEN_LEASE_FILE" && test ! -L "$TOKEN_LEASE_FILE"
 test "$(stat -c '%u:%a' "$TOKEN_LEASE_FILE")" = "$(id -u):600"
 test "$(cat "$TOKEN_LEASE_FILE")" = "$TOKEN_STAGE"
 test ! -e "$TOKEN_ACK_FILE" && test ! -L "$TOKEN_ACK_FILE"
-sudo install -m 0600 -o root -g root -- \
-  "$TOKEN_STAGE" /run/agi-libkrun-registration-token
-TOKEN_METADATA=$(sudo stat -c '%U:%G:%a' \
-  /run/agi-libkrun-registration-token)
-test "$TOKEN_METADATA" = root:root:600
+[[ ! -e "$ROOT_TOKEN" && ! -L "$ROOT_TOKEN" ]]
+sudo install -m 0600 -o root -g root -- "$TOKEN_STAGE" "$ROOT_TOKEN"
+ROOT_TOKEN_ID=$(stat -c '%u:%g:%a:%h:%d:%i' -- "$ROOT_TOKEN")
+promoted_token_matches
 printf '%s' promoted > "$TOKEN_ACK_FILE"
 chmod 0600 "$TOKEN_ACK_FILE"
 test "$(stat -c '%u:%a' "$TOKEN_ACK_FILE")" = "$(id -u):600"
@@ -450,7 +465,7 @@ test ! -e "$TOKEN_ACK_FILE" && test ! -L "$TOKEN_ACK_FILE"
 cleanup_root_token() {
   local original_status=$?
   trap - EXIT
-  if ! sudo rm -f -- /run/agi-libkrun-registration-token; then
+  if ! cleanup_promoted_token; then
     echo "Root-owned registration token cleanup failed." >&2
     exit 1
   fi
@@ -458,11 +473,13 @@ cleanup_root_token() {
 }
 trap cleanup_root_token EXIT
 trap 'exit 1' HUP INT TERM
-unset TOKEN_STAGE TOKEN_STAGE_DIR TOKEN_LEASE_FILE TOKEN_ACK_FILE TOKEN_METADATA
+unset TOKEN_STAGE TOKEN_STAGE_DIR TOKEN_LEASE_FILE TOKEN_ACK_FILE
 ```
 
-If promotion cannot complete immediately, the lease and shell traps remove
-both copies. Mint a new token later; never reuse or leave one behind.
+If promotion fails, the lease cleans the stage. The shell traps remove only
+the root copy whose owner, group, mode, link count, device and inode match
+the promotion record. If that record is missing or differs, stop for owner
+review. Never inspect the token contents, replace the file or reuse the token.
 
 ## Prepare And Validate The One-Job Runner
 
@@ -475,6 +492,7 @@ export PREPARATION_LOG=\
 ( set -o noclobber; : > "$PREPARATION_LOG" )
 chmod 0600 "$PREPARATION_LOG"
 set -o pipefail
+promoted_token_matches
 sudo "$SOURCE_DIR/.github/runner/agi/prepare-libkrun-ephemeral-runner.sh" \
   /run/agi-libkrun-registration-token \
   "$RUNNER_LABEL" \
@@ -486,8 +504,9 @@ sudo "$SOURCE_DIR/.github/runner/agi/prepare-libkrun-ephemeral-runner.sh" \
   "$AGI_WORKFLOW_DIGEST" \
   "$TEST_SCOPE_DIGEST" \
   "$RUNNER_GROUP_ID" | tee "$PREPARATION_LOG"
-test ! -e /run/agi-libkrun-registration-token
+[[ ! -e "$ROOT_TOKEN" && ! -L "$ROOT_TOKEN" ]]
 trap - EXIT HUP INT TERM
+unset ROOT_TOKEN ROOT_TOKEN_ID
 chmod 0400 "$PREPARATION_LOG"
 ```
 
@@ -759,9 +778,24 @@ into dashboard result data or use them to change an Arm compatibility claim.
   reviewed code change and start a new run.
 - **Token-stage interruption:** remove only the exact private stage returned by
   the reviewed helper. Mint a new token; never reuse the old one.
-- **Preparation failure:** preserve the private log. The script performs early
-  rollback before persistent state and reviewed cleanup afterward. Do not retry
-  until both runner-service journals have been inspected.
+- **Before registration:** ordinary errors and handled interrupts use local
+  rollback. If token cleanup, state removal or any rollback step fails, stop
+  for CRB owner review. Preserve the private log and both service journals.
+  Do not approve the deployment or retry preparation.
+- **Registration attempted, readiness unconfirmed:** the registration request
+  may have succeeded even if the client failed or `.runner` is absent.
+  The root-only marker in `/var/lib/agi-libkrun-ephemeral` transitions from
+  `before-registration` to `registration-pending` before configuration.
+  Only successful readiness reporting permits `restart-shared-runner`.
+  Until then automatic cleanup can stop the worker but must retain the gate,
+  files and accounts. Preserve the private log, enrollment evidence and journals
+  in place. Keep the host isolated. Require separately reviewed recovery by
+  the CRB and organization owners to reconcile the exact registration and run
+  attempt. Never create or rename a marker, synthesize a receipt, delete a
+  registration, or retry preparation to recover a missing receipt.
+- **Readiness reported but log or receipt unavailable:** stop for the same
+  owner review. A service marker is not an operator receipt. Never approve
+  the deployment or run the finalizer without the original validated anchors.
 - **Cancellation or timeout:** do not restart the permanent listener manually.
   Wait for `github-actions-runner-libkrun-cleanup.service`, then run the
   finalizer for the exact run attempt and create a `cleanup-only` receipt. Do

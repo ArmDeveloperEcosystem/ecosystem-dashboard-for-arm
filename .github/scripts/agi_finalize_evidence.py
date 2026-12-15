@@ -557,6 +557,8 @@ def _validate_cleanup(
         raise FinalizationError("cleanup attestation does not prove complete teardown")
 
     plan = bundle["plan"]
+    # Bundle v1 identifies the run, not a specific enrollment. Registration and
+    # receipt anchors must come independently from the operator's preparation.
     trusted_registration_id = _decimal(
         expected_runner_registration_id, "trusted runner registration ID"
     )
@@ -1026,7 +1028,7 @@ def finalize_evidence(
     comparison = _contract(
         comparator.compare_results,
         bundle["ubuntu_raw_result"],
-        evidence,
+        evidence_bytes,
         expected_repository_sha=plan["repository_sha"],
         expected_ubuntu_workflow_digest=plan["ubuntu_workflow_digest"],
         expected_agi_workflow_digest=plan["agi_workflow_digest"],

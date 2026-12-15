@@ -642,6 +642,8 @@ PY
 rm -rf "$TOKEN_STREAM_FIXTURE"
 trap - EXIT HUP INT TERM
 
+bash "$SCRIPT_DIR/test-libkrun-runner-recovery.sh"
+
 awk '
   $0 == "```bash" { capture = 1; next }
   capture && $0 == "```" { capture = 0; next }

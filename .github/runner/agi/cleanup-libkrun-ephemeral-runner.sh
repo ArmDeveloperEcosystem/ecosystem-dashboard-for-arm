@@ -42,6 +42,22 @@ if ! flock -w 30 9; then
   exit 1
 fi
 
+# BEGIN_PREPARATION_GATE
+# ExecStopPost and boot can both request cleanup without the preparing shell.
+# An incomplete preparation permits stopping the listener, never teardown.
+restart_marker="$STATE_DIR/restart-shared-runner"
+if [[ ! -d "$STATE_DIR" || -L "$STATE_DIR" \
+  || "$(stat -c '%u:%g:%a' -- "$STATE_DIR")" != 0:0:711 \
+  || ! -f "$restart_marker" || -L "$restart_marker" \
+  || "$(stat -c '%u:%g:%a:%h:%s' -- "$restart_marker")" != 0:0:600:1:0 \
+  || -e "$STATE_DIR/before-registration" || -L "$STATE_DIR/before-registration" \
+  || -e "$STATE_DIR/registration-pending" || -L "$STATE_DIR/registration-pending" ]]; then
+  systemctl stop "$SERVICE" || echo "Unable to confirm the one-job service stopped." >&2
+  echo "Preparation not confirmed; shared restart withheld. Preserve state for owner review." >&2
+  exit 1
+fi
+# END_PREPARATION_GATE
+
 failures=()
 claim_failures=()
 record_failure() {
@@ -417,6 +433,13 @@ if [[ -n "$job_uid" ]]; then
   done
 fi
 
+# BEGIN_CLEANUP_EVIDENCE_GATE
+if [[ "${#claim_failures[@]}" -ne 0 ]]; then
+  printf 'cleanup_attestation_failure=%s\n' "${claim_failures[@]}" >&2
+  echo "Cleanup evidence incomplete; shared restart withheld. Preserve state for owner review." >&2
+  exit 1
+fi
+# END_CLEANUP_EVIDENCE_GATE
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
@@ -453,14 +476,6 @@ rm -f \
   "$ADMISSION_HOOK" "$ADMISSION_CONFIG" "$JOB_SANDBOX" "$COMMAND_GUARD" "$CONFIG_EXEC" \
   || record_failure "unable to remove root-owned runner boundary files"
 
-restart_required=false
-if [[ -e "$STATE_DIR/restart-shared-runner" ]]; then
-  restart_required=true
-fi
-if [[ "$restart_required" != true ]]; then
-  record_failure "the permanent runner recovery marker is missing"
-fi
-
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
@@ -468,8 +483,15 @@ if [[ "${#failures[@]}" -ne 0 ]]; then
   exit 1
 fi
 
-rm -rf --one-file-system "$STATE_DIR" || record_failure "unable to remove ephemeral state"
-if [[ -e "$STATE_DIR" ]]; then
+if [[ ! -d "$STATE_DIR" || -L "$STATE_DIR" || ! -f "$restart_marker" || -L "$restart_marker" ]]; then
+  record_failure "ephemeral state changed during cleanup"
+else
+  if ! rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" "$restart_marker" \
+    || ! rmdir "$STATE_DIR"; then
+    record_failure "unable to remove ephemeral state"
+  fi
+fi
+if [[ -e "$STATE_DIR" || -L "$STATE_DIR" ]]; then
   record_failure "ephemeral state remains after cleanup"
 fi
 
@@ -498,12 +520,6 @@ systemctl --no-block start "$SHARED_SERVICE" \
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
-  exit 1
-fi
-
-if [[ "${#claim_failures[@]}" -ne 0 ]]; then
-  printf 'ephemeral_runner_cleanup=complete_without_attestation\n' >&2
-  printf 'cleanup_attestation_failure=%s\n' "${claim_failures[@]}" >&2
   exit 1
 fi
 
