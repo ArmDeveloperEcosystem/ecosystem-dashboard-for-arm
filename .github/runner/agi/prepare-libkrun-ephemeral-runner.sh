@@ -949,7 +949,9 @@ TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size=64M,nr_in
 TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
 TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
 TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777
-ExecStart=$INSTALL_DIR/run.sh
+# Observe the one-job listener's actual exit status. The upstream restart
+# wrappers can translate a listener failure to a successful service exit.
+ExecStart=$INSTALL_DIR/bin/Runner.Listener run
 KillMode=control-group
 KillSignal=SIGTERM
 TimeoutStopSec=5min

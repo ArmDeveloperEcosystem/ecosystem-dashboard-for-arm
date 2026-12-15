@@ -858,7 +858,7 @@ grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/job-inputs:rw,nodev,nosuid,size
 grep -Fq 'TemporaryFileSystem=$INSTALL_DIR/_work/trusted-results:rw,nodev,nosuid,size=64M,nr_inodes=4096,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
 grep -Fq 'TemporaryFileSystem=/var/tmp:rw,nodev,nosuid,size=1G,nr_inodes=65536,mode=1777' "$PREPARE"
-grep -Fq 'ExecStart=$INSTALL_DIR/run.sh' "$PREPARE"
+grep -Fxq 'ExecStart=$INSTALL_DIR/bin/Runner.Listener run' "$PREPARE"
 
 grep -Fq '"$AGI_GUARD" "$AGI_SANDBOX" /usr/bin/mkdir -p \' "$WORKFLOW"
 test "$(grep -Fc '/usr/bin/bsdtar \' "$WORKFLOW")" -eq 2
