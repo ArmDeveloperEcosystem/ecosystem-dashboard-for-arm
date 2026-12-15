@@ -849,18 +849,21 @@ def _lane_kind(job: Mapping[str, Any], category: str) -> str:
 
 
 def _blockers(
-    *, category: str, runner: str, lane_kind: str, install_mode: str
+    *, category: str, runner: str, lane_kind: str, install_mode: str, containerized: bool
 ) -> list[str]:
     blockers: set[str] = set()
     category_blocker = {
         "hardware/KVM": "specialized_hardware_or_kvm",
         "desktop/manual": "desktop_or_manual_validation",
-        "service/container": "service_or_container_isolation",
-        "source build": "source_build_toolchain",
         "other": "manual_classification",
     }.get(category)
     if category_blocker is not None:
         blockers.add(category_blocker)
+    # Category priority must not hide independent installation or isolation needs.
+    if category == "service/container" or containerized:
+        blockers.add("service_or_container_isolation")
+    if category == "source build" or install_mode == "source build":
+        blockers.add("source_build_toolchain")
     if runner != APPROVED_AGI_LANE:
         blockers.add("runner_migration_required")
     if "manual" in lane_kind.casefold():
@@ -896,6 +899,7 @@ def _workflow_row(
             runner=runner,
             lane_kind=lane_kind,
             install_mode=install_mode,
+            containerized=bool(job.get("container") or job.get("services")),
         ),
     }
 
@@ -1032,9 +1036,37 @@ def build_inventory(
     }
 
 
+def _batch_registrations(raw: bytes, path: str) -> dict[str, str]:
+    """Validate the whole jobs mapping using only the verified Git blob."""
+    from batch_artifact_attestation import MAX_PACKAGES_PER_BATCH
+
+    document = parse_workflow_bytes(raw, path)
+    jobs = _mapping(document.get("jobs"), f"{path} jobs")
+    summary = _mapping(jobs.get("summary"), f"{path} summary")
+    if next(reversed(jobs)) != "summary" or "uses" in summary:
+        raise InventoryError(f"{path} must end with the summary job")
+    if not 1 <= len(jobs) - 1 <= MAX_PACKAGES_PER_BATCH:
+        raise InventoryError(f"{path} has an invalid package count")
+
+    registrations = {}
+    for job, definition in jobs.items():
+        if job == "summary":
+            continue
+        uses = _mapping(definition, f"{path} job {job}").get("uses")
+        if (
+            not re.fullmatch(r"test-[A-Za-z0-9][A-Za-z0-9_-]{0,99}", job)
+            or not isinstance(uses, str)
+            or not re.fullmatch(r"\./\.github/workflows/test-[A-Za-z0-9][A-Za-z0-9_-]*\.yml", uses)
+        ):
+            raise InventoryError(f"{path} has a malformed package job: {job}")
+        registrations[job] = uses.removeprefix("./")
+    if summary.get("needs") != list(registrations):
+        raise InventoryError(f"{path} summary needs must match the ordered package jobs")
+    return registrations
+
+
 def build_batch_review(root: Path, inventory: dict[str, Any]) -> dict[str, Any]:
     """Join the complete inventory to the reviewed batches, never a dispatch plan."""
-    from batch_artifact_attestation import load_registrations
     from orchestration_contract import BATCH_COUNT, expected_workflow_path
 
     sha = inventory["repository_sha"]
@@ -1048,15 +1080,18 @@ def build_batch_review(root: Path, inventory: dict[str, Any]) -> dict[str, Any]:
         raise InventoryError(f"unexpected batch set: {min(actual ^ batches.keys())}")
 
     registrations = {}
+    seen_jobs: set[str] = set()
     for path, batch in batches.items():
         source = root / path
         committed = _read_committed_workflow_bytes(root, sha, path)
         if _read_workflow_bytes(source) != committed:
             raise InventoryError(f"batch differs from its Git blob: {path}")
-        for job, filename in load_registrations(source, batch=batch):
-            package = f".github/workflows/{filename}"
+        for job, package in _batch_registrations(committed, path).items():
             if package in registrations:
-                raise InventoryError(f"workflow registered in multiple batches: {filename}")
+                raise InventoryError(f"workflow registered in multiple batches: {package}")
+            if job in seen_jobs:
+                raise InventoryError(f"duplicate job across batches: {job}")
+            seen_jobs.add(job)
             registrations[package] = {"batch": batch, "job": job}
     paths = {row["path"] for row in inventory["rows"]}
     if paths != registrations.keys():

@@ -899,10 +899,13 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
             workflows = write_workflow(root, "gzip").parent
             write_workflow(root, "pigz")
 
-            def batch(number, slug):
+            def batch(number, slug, *, job=None, needs=None, extra=""):
+                job = job or f"test-{slug}"
+                needs = f"[{job}]" if needs is None else needs
                 (workflows / f"test-all-packages-batch{number}.yml").write_text(
-                    f"jobs:\n  test-{slug}:\n"
-                    f"    uses: ./.github/workflows/test-{slug}.yml\n  summary:\n",
+                    f"jobs:\n  {job}:\n"
+                    f"    uses: ./.github/workflows/test-{slug}.yml\n"
+                    f"  summary:\n    needs: {needs}\n{extra}",
                     encoding="utf-8",
                 )
 
@@ -916,7 +919,20 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                 **original["rows"][0], "batch": 2, "job": "test-gzip"
             })
             self.assertNotIn("batch", original["rows"][0])
-            batch(2, "pigz")
+            for needs in ("[]", "[test-pigz]", "[test-gzip, test-gzip]", "test-gzip"):
+                with self.subTest(needs=needs):
+                    batch(2, "gzip", needs=needs)
+                    with self.assertRaisesRegex(inventory.InventoryError, "needs"):
+                        inventory.build_batch_review(root, original)
+            batch(2, "gzip", extra=(
+                "  test-again:\n    uses: ./.github/workflows/test-pigz.yml\n"
+            ))
+            with self.assertRaises(inventory.InventoryError):
+                inventory.build_batch_review(root, original)
+            batch(2, "gzip", job="test-pigz")
+            with self.assertRaisesRegex(inventory.InventoryError, "duplicate job"):
+                inventory.build_batch_review(root, original)
+            batch(2, "pigz", job="test-again")
             with self.assertRaisesRegex(inventory.InventoryError, "multiple batches"):
                 inventory.build_batch_review(root, original)
             batch(2, "missing")
@@ -926,8 +942,34 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(inventory.InventoryError, "unexpected batch"):
                 inventory.build_batch_review(root, original)
 
+    def test_batch_review_parses_only_the_verified_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "orchestration_contract.BATCH_COUNT", 1
+        ), mock.patch.object(inventory, "_run_git", side_effect=_git_query):
+            root = Path(directory).resolve()
+            workflows = write_workflow(root, "gzip").parent
+            batch = workflows / "test-all-packages-batch1.yml"
+            batch.write_text(
+                "jobs:\n  test-gzip:\n    uses: ./.github/workflows/test-gzip.yml\n"
+                "  summary:\n    needs: [test-gzip]\n",
+                encoding="utf-8",
+            )
+            original = inventory.build_inventory(root, EXPECTED_SHA)
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("reopen")):
+                review = inventory.build_batch_review(root, original)
+            self.assertEqual("test-gzip", review["rows"][0]["job"])
+            with mock.patch.object(inventory, "_read_workflow_bytes", return_value=b"changed"):
+                with self.assertRaisesRegex(inventory.InventoryError, "differs from its Git blob"):
+                    inventory.build_batch_review(root, original)
+
     def test_snapshot_has_exact_authoritative_package_total(self) -> None:
         result = build_inventory(REPOSITORY_ROOT)
+        rows = {row["slug"]: row for row in result["rows"]}
+        for slug in ("smcpp", "submarine"):
+            with self.subTest(slug=slug):
+                self.assertEqual("service/container", rows[slug]["category"])
+                self.assertIn("service_or_container_isolation", rows[slug]["blockers"])
+                self.assertIn("source_build_toolchain", rows[slug]["blockers"])
         self.assertEqual(966, result["summary"]["total"])
         self.assertEqual(966, len(result["rows"]))
         self.assertEqual(

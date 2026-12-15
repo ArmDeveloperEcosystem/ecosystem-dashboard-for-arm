@@ -138,6 +138,34 @@ class InstalledPackageTests(unittest.TestCase):
 
 
 class ProbeContractTests(unittest.TestCase):
+    def test_certificate_requires_full_rfc2253_subject_and_matching_keys(self):
+        expected = b"subject=CN=arm64.openssl.test,O=Arm,L=Austin,ST=TX,C=US\n"
+
+        def check(subject, key=b"public"):
+            def run(*args):
+                if "-subject" in args:
+                    self.assertEqual(args[-2:], ("-nameopt", "RFC2253"))
+                    return subject
+                if "-pubout" in args:
+                    return key
+                if "-pubkey" in args:
+                    return b"public"
+                return b""
+
+            probe.check_certificate(run)
+
+        check(expected)
+        for subject in (
+            expected.replace(b"O=Arm", b"O=Other"),
+            expected.replace(b",L=Austin", b""),
+            expected.replace(b"CN=", b"CN=other,CN="),
+        ):
+            with self.subTest(subject=subject), self.assertRaisesRegex(probe.ProbeError, "subject"):
+                check(subject)
+        for key in (b"", b"different"):
+            with self.subTest(key=key), self.assertRaisesRegex(probe.ProbeError, "key"):
+                check(expected, key)
+
     def test_cli_rejects_unlisted_commands_and_paths(self):
         for args in (
             (),

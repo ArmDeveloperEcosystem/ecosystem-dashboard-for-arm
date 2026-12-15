@@ -60,9 +60,8 @@ def check_certificate(run: Callable[..., bytes]) -> None:
     )
     x509 = ("x509", "-in", "certificate.pem", "-noout")
     subject = run(*x509, "-subject", "-nameopt", "RFC2253")
-    attributes = subject.partition(b"=")[2].strip().split(b",")
-    if b"CN=arm64.openssl.test" not in attributes:
-        raise ProbeError("unexpected certificate common name")
+    if subject.rstrip(b"\n") != b"subject=CN=arm64.openssl.test,O=Arm,L=Austin,ST=TX,C=US":
+        raise ProbeError("unexpected certificate subject")
     public = run("pkey", "-in", "private.key", "-pubout")
     if not public or public != run(*x509, "-pubkey"):
         raise ProbeError("certificate and key do not match")
