@@ -779,8 +779,12 @@ into dashboard result data or use them to change an Arm compatibility claim.
 - **Token-stage interruption:** remove only the exact private stage returned by
   the reviewed helper. Mint a new token; never reuse the old one.
 - **Before registration:** ordinary errors and handled interrupts use local
-  rollback. If token cleanup, state removal or any rollback step fails, stop
-  for CRB owner review. Preserve the private log and both service journals.
+  rollback. Before the recovery gate is armed, rollback checks that its
+  cleanup unit is inactive without stopping it: stopping a required unit can
+  also stop the shared listener. After successful rollback, confirm the
+  permanent listener is online and idle. If token cleanup, state removal or
+  any rollback step fails, stop for CRB owner review. Preserve the private
+  log and both service journals.
   Do not approve the deployment or retry preparation.
 - **Registration attempted, readiness unconfirmed:** the registration request
   may have succeeded even if the client failed or `.runner` is absent.
@@ -796,6 +800,14 @@ into dashboard result data or use them to change an Arm compatibility claim.
 - **Readiness reported but log or receipt unavailable:** stop for the same
   owner review. A service marker is not an operator receipt. Never approve
   the deployment or run the finalizer without the original validated anchors.
+- **Local registration after a job:** the ephemeral listener may remove
+  `.runner` itself. Cleanup accepts absence only after readiness, verified
+  root admission and enrollment, a matching host and boot, an admitted job's
+  completion hook, a clean systemd listener exit and removal of local runner
+  credentials. Both completion signals must match the enrollment receipt
+  digest. Completion is not a successful test result or proof of remote
+  deregistration. A malformed, linked or conflicting file still blocks cleanup.
+  Never create or repair these signals by hand.
 - **Cancellation or timeout:** do not restart the permanent listener manually.
   Wait for `github-actions-runner-libkrun-cleanup.service`, then run the
   finalizer for the exact run attempt and create a `cleanup-only` receipt. Do

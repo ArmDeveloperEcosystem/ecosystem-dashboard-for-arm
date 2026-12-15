@@ -177,6 +177,7 @@ fi
 reviewed_paths=(
   .github/runner/agi/attest-agi-cleanup.sh
   .github/runner/agi/admit-libkrun-job.sh
+  .github/runner/agi/complete-libkrun-job.sh
   .github/runner/agi/agi-libkrun-config-exec.c
   .github/runner/agi/agi-libkrun-sandbox-exec.c
   .github/runner/agi/agi-libkrun-command-guard.sh
@@ -370,9 +371,18 @@ early_rollback() {
     if ! state=$(systemctl show --property=LoadState --value "$unit"); then
       rollback_error "cannot inspect $unit"
     elif [[ "$state" == loaded ]]; then
-      rollback_step systemctl stop "$unit"
       if [[ "$unit" == "$CLEANUP_SERVICE" ]]; then
         cleanup_loaded=true
+      fi
+      # Even stopping an idle Requires= dependency can stop the shared runner.
+      # Before arming, this attempt has only installed the cleanup unit.
+      if [[ "$unit" == "$CLEANUP_SERVICE" && "$cleanup_armed" == false ]]; then
+        if ! state=$(systemctl show --property=ActiveState --value "$unit") \
+          || [[ "$state" != inactive ]]; then
+          rollback_error "cannot confirm inactive cleanup unit before arming"
+        fi
+      else
+        rollback_step systemctl stop "$unit"
       fi
     elif [[ "$state" != not-found ]]; then
       rollback_error "unexpected unit state for $unit: $state"
@@ -426,6 +436,9 @@ early_rollback() {
     echo "Early rollback incomplete; shared restart withheld. Preserve state and journals for review." >&2
   elif [[ "$cleanup_armed" == true ]]; then
     rollback_step systemctl restart "$SHARED_SERVICE"
+  elif [[ "$cleanup_loaded" == true ]]; then
+    # Restore the preflight state without cycling an already active listener.
+    rollback_step systemctl start "$SHARED_SERVICE"
   fi
   exit "$rc"
 }
@@ -911,6 +924,8 @@ JOB_UID=$(id -u "$JOB_USER")
 JOB_GID=$(id -g "$JOB_USER")
 WORK_GID=$(getent group "$WORK_GROUP" | cut -d: -f3)
 
+install -m 0755 -o root -g root \
+  "$SCRIPT_DIR/complete-libkrun-job.sh" "$STATE_DIR/job-completed.sh"
 cat > "/etc/systemd/system/$SERVICE" <<EOF
 [Unit]
 Description=One-job GitHub Actions Runner - Arm AGI libkrun pilot
@@ -925,6 +940,7 @@ SupplementaryGroups=$WORK_GROUP
 WorkingDirectory=$INSTALL_DIR
 Environment=HOME=/home/$RUNNER_USER
 Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=$ADMISSION_HOOK
+Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=$STATE_DIR/job-completed.sh
 TemporaryFileSystem=$INSTALL_DIR/_work:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0755,uid=$RUNNER_UID,gid=$RUNNER_GID
 TemporaryFileSystem=$INSTALL_DIR/_work/_temp:rw,nodev,nosuid,size=2G,nr_inodes=131072,mode=0700,uid=$RUNNER_UID,gid=$RUNNER_GID
 TemporaryFileSystem=$INSTALL_DIR/_work/job-temp:rw,nodev,nosuid,size=16G,nr_inodes=524288,mode=0770,uid=$JOB_UID,gid=$WORK_GID
@@ -967,6 +983,7 @@ TasksMax=4096
 LimitNOFILE=65536
 CPUQuota=1600%
 IOWeight=50
+ExecStopPost=-+$CLEANUP_HELPER --record-listener-exit $ENROLLMENT_RECEIPT_SHA256
 ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE
 EOF
 

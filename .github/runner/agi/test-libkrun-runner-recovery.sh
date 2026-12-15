@@ -21,8 +21,15 @@ extract() {
 extract "$prepare" PREPARATION_RECOVERY
 extract "$prepare" PREPARATION_TOKEN_CLEANUP
 extract "$prepare" REGISTRATION_ATTEMPT
+extract "$scripts/admit-libkrun-job.sh" JOB_ADMISSION_SIGNAL
+extract "$scripts/complete-libkrun-job.sh" JOB_COMPLETION_SIGNAL
+extract "$cleanup" LISTENER_EXIT
 extract "$cleanup" PREPARATION_GATE
+extract "$cleanup" CLEANUP_RUNNER_METADATA_VALIDATOR
+extract "$cleanup" LOCAL_REGISTRATION_GATE
 extract "$cleanup" CLEANUP_EVIDENCE_GATE
+awk '/^import json$/ { capture=1 } /^PY$/ { exit } capture { print }' \
+  "$fixture/CLEANUP_RUNNER_METADATA_VALIDATOR" > "$fixture/metadata.py"
 awk '/^promoted_token_matches\(\)/ { capture = 1 }
      capture { print }
      capture && /^}/ { exit }' "$operations" > "$fixture/promoted"
@@ -45,9 +52,15 @@ awk '
 ' "$prepare"
 awk '
   /# BEGIN_PREPARATION_GATE/ { gate = NR }
+  /^if ! load_admission_config/ { config = NR }
+  /! validate_enrollment_receipt;/ { receipt = NR }
+  /^CURRENT_HOST_IDENTITY_DIGEST=/ { host = NR }
+  /^systemctl stop "\$SERVICE"/ { stop = NR }
+  /# BEGIN_LOCAL_REGISTRATION_GATE/ { registration = NR }
   /# BEGIN_CLEANUP_EVIDENCE_GATE/ { evidence = NR }
   /^rm -f "\/etc\/systemd\/system\// { teardown = NR; exit }
-  END { exit !(gate && gate < evidence && evidence < teardown) }
+  END { exit !(gate && gate < config && config < receipt && receipt < host &&
+               host < stop && stop < registration && registration < evidence && evidence < teardown) }
 ' "$cleanup"
 
 mkdir "$fixture/before" "$fixture/pending" "$fixture/ready" "$fixture/conflict"
@@ -56,13 +69,19 @@ touch "$fixture/before/before-registration" "$fixture/pending/registration-pendi
   "$fixture/conflict/registration-pending" "$fixture/file" "$fixture/input"
 ln -s ready "$fixture/link"
 ln -s missing "$fixture/dangling"
+mkdir "$fixture/install"
+metadata='{"agentId":2468,"agentName":"fixture","gitHubUrl":"https://github.com/ArmDeveloperEcosystem","workFolder":"_work"}'
+printf '%s\n' "$metadata" > "$fixture/install/.runner"
+python=$(command -v python3)
 
 run_case() {
-  env -i "$BASH" --noprofile --norc -s -- "$fixture" "$1" "$2" <<'CASE'
+  env -i "$BASH" --noprofile --norc -s -- "$fixture" "$1" "$2" "$python" <<'CASE'
 set -Eeuo pipefail
 cd "$1"
 PATH=/nonexistent
-scenario=$2 STATE_DIR=$3
+scenario=$2 STATE_DIR=$3 python=$4
+EXPECTED_ENROLLMENT_RECEIPT_SHA256=$(printf '%064d' 1)
+EXPECTED_RUNNER_REGISTRATION_ID=2468
 SERVICE=worker CLEANUP_SERVICE=cleanup SHARED_SERVICE=shared
 INSTALL_DIR=absent EVIDENCE_ROOT=evidence SHARED_DROPIN_DIR=dropin
 JOB_USER=job RUNNER_USER=control JOB_GROUP=job RUNNER_GROUP=control WORK_GROUP=work
@@ -91,12 +110,45 @@ stat() {
   esac
 }
 case "$scenario" in
-  boot|claim|bad-mode)
+  admit)
+    RUNNER_METADATA=install/.runner
+    fail() { exit 1; }
+    . ./JOB_ADMISSION_SIGNAL
+    exit 0 ;;
+  complete)
+    install_dir=install
+    mv() {
+      [[ "$*" == "-T -- install/.agi-admitted install/.agi-completed" ]] || return 1
+      /bin/mv "$3" "$4"
+    }
+    . ./JOB_COMPLETION_SIGNAL
+    exit 0 ;;
+  exit-ok|exit-failed|exit-killed|exit-timeout)
+    SERVICE_RESULT=success EXIT_CODE=exited EXIT_STATUS=0
+    case "$scenario" in
+      exit-failed) EXIT_STATUS=1 ;;
+      exit-killed) EXIT_CODE=killed ;;
+      exit-timeout) SERVICE_RESULT=timeout ;;
+    esac
+    set -- --record-listener-exit "$EXPECTED_ENROLLMENT_RECEIPT_SHA256"
+    . ./LISTENER_EXIT
+    exit 2 ;;
+  boot|claim|bad-mode|admission-invalid|receipt-invalid|boot-changed)
     . ./PREPARATION_GATE
-    claim_failures=()
-    if [[ $scenario == claim ]]; then claim_failures=(mismatch); fi
+    claim_failures=() failures=()
+    CONTROL_USER=control INSTALL_DIR=install
+    id() { echo 1234; }
+    record_claim_failure() { claim_failures+=("$1"); }
+    read_local_runner_registration_id() {
+      [[ $1 == 1234 && $scenario == boot ]] || exit 2
+      # Fixture files belong to the test process, including during root preflight.
+      "$python" -I -S ./metadata.py install/.runner fixture "$EUID" "$STATE_DIR" \
+        "$EXPECTED_ENROLLMENT_RECEIPT_SHA256"
+    }
+    if [[ $scenario != boot ]]; then claim_failures=("$scenario"); fi
+    . ./LOCAL_REGISTRATION_GATE
     . ./CLEANUP_EVIDENCE_GATE
-    echo authorized
+    echo "authorized $registration"
     exit 0 ;;
   promotion)
     . ./promoted
@@ -158,6 +210,62 @@ for state in before pending conflict file link dangling missing; do
 done
 check claim ready 1 "shared restart withheld"
 check bad-mode ready 1 "service stop worker"
-check boot ready 0 authorized
+check boot ready 0 "authorized 2468"
 check promotion before 0 matched
+
+# Replay an admitted job followed by the listener's normal local self-removal.
+install=$fixture/install
+check complete ready 1 "Missing or conflicting"
+check admit ready 0 ""
+rm "$install/.runner"
+check boot ready 1 "local runner registration"
+check complete ready 0 ""
+for result in exit-failed exit-killed exit-timeout; do
+  check "$result" ready 0 ""
+  test ! -e "$fixture/ready/listener-exited"
+  check boot ready 1 "local runner registration"
+done
+check exit-ok ready 0 ""
+check boot ready 0 "authorized completed"
+for prior_failure in admission-invalid receipt-invalid boot-changed; do
+  check "$prior_failure" ready 1 "cleanup_attestation_failure=$prior_failure"
+done
+for marker in "$install/.agi-completed" "$fixture/ready/listener-exited"; do
+  mv "$marker" "$marker.saved"
+  check boot ready 1 "local runner registration"
+  ln -s "$marker.saved" "$marker"
+  check boot ready 1 "local runner registration"
+  rm "$marker"
+  printf '%064d\n' 2 > "$marker"
+  check boot ready 1 "local runner registration"
+  mv -f "$marker.saved" "$marker"
+done
+for conflict in .agi-admitted .credentials .credentials_rsaparams .runner_migrated; do
+  touch "$install/$conflict"
+  check boot ready 1 "local runner registration"
+  rm "$install/$conflict"
+done
+# Even valid completion signals cannot override a conflicting local identity.
+printf '%s\n' "$metadata" > "$install/.runner"
+cp "$install/.agi-completed" "$install/.agi-admitted"
+check boot ready 1 "local runner registration"
+rm "$install/.agi-admitted"
+chmod 0644 "$fixture/ready/listener-exited"
+check boot ready 1 "local runner registration"
+chmod 0600 "$fixture/ready/listener-exited"
+for invalid in malformed "${metadata/2468/9876}" "${metadata/fixture/other}"; do
+  printf '%s\n' "$invalid" > "$install/.runner"
+  check boot ready 1 "local runner registration"
+done
+printf '%s\n' "$metadata" > "$fixture/valid"
+rm "$install/.runner"
+ln "$fixture/valid" "$install/.runner"
+check boot ready 1 "local runner registration"
+rm "$install/.runner"
+ln -s "$fixture/valid" "$install/.runner"
+check boot ready 1 "local runner registration"
+rm "$fixture/valid"
+check boot ready 1 "local runner registration"
+rm "$install/.runner"
+check boot ready 0 "authorized completed"
 echo "Runner recovery checks passed."

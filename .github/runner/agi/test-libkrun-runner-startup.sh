@@ -53,7 +53,8 @@ MAX_RUNNER_NAME=agi-libkrun-v1-${MAX_RUNNER_NAME_DIGEST:0:48}
 [[ "${#MAX_RUNNER_NAME}" -eq 63 ]]
 
 for script in \
-  "$PREPARE" "$ADMISSION" "$CLEANUP" "$ATTESTER" "$FINALIZER" "$TOKEN_LEASE"; do
+  "$PREPARE" "$ADMISSION" "$SCRIPT_DIR/complete-libkrun-job.sh" "$CLEANUP" \
+  "$ATTESTER" "$FINALIZER" "$TOKEN_LEASE"; do
   bash -n "$script"
 done
 
@@ -115,6 +116,7 @@ for reviewed_path in \
   .github/scripts/agi_emit_evidence.py \
   .github/scripts/agi_operator_contract.py \
   .github/scripts/agi_workflow_inventory.py \
+  .github/runner/agi/complete-libkrun-job.sh \
   .github/runner/agi/stage-libkrun-registration-token.py \
   .github/runner/agi/lease-libkrun-registration-token.sh \
   .github/runner/agi/cohorts/canary-001.yml; do
@@ -187,6 +189,8 @@ for validator in prepare admission cleanup; do
   arguments=("$RUNNER_NAME")
   if [[ "$validator" == prepare ]]; then
     arguments+=(https://github.com/ArmDeveloperEcosystem)
+  elif [[ "$validator" == cleanup ]]; then
+    arguments+=("$(id -u)" "$RUNNER_METADATA_FIXTURE" "$(printf '%064d' 0)")
   fi
   for valid in plain bom; do
     test "$(python3 "$RUNNER_METADATA_FIXTURE/$validator.py" \
@@ -566,9 +570,15 @@ cleanup_token() { record token; }
 flock() { record "flock $*"; }
 systemctl() {
   if [[ "$1" == show ]]; then
-    if [[ "$4" == worker ]]; then echo not-found; else echo loaded; fi
+    if [[ "$2" == --property=ActiveState ]]; then
+      [[ "$4" == cleanup && "$failure" != inspect ]] || return 1
+      echo "${cleanup_state:-inactive}"
+    elif [[ "$4" == worker ]]; then echo not-found; else echo loaded; fi
   else
-    record "$@"
+    record "$@" || return 1
+    if [[ "$*" == "stop cleanup" && "${requires_loaded:-false}" == true ]]; then
+      record "propagated stop shared"
+    fi
   fi
 }
 getent() { return "$lookup_status"; }
@@ -621,7 +631,22 @@ clean = [
     "disable cleanup", "rm gate", "rmdir dropin", "daemon-reload",
     "enable shared", "restart shared",
 ]
-assert recover("exit 7", 7)[0] == clean[:-2]
+# The drop-in has been loaded, but enable, state creation or marker installation
+# can still fail. Model systemd's Requires= stop propagation, even for idle units.
+assert source.index("Requires=$CLEANUP_SERVICE") < source.index("cleanup_armed=true")
+unarmed = "requires_loaded=true\n"
+pre_arm = ["token", *clean[2:-2], "start shared"]
+assert recover(unarmed + "exit 7", 7)[0] == pre_arm
+assert recover(unarmed + "kill -TERM $$", 143)[0] == pre_arm
+assert recover(unarmed + "STATE_DIR=missing; exit 8", 8)[0] == [
+    call for call in pre_arm if "state" not in call
+]
+for fault in ("inspect", "active", "activating", "failed", "daemon-reload"):
+    state = "inactive" if fault == "daemon-reload" else fault
+    calls, errors = recover(unarmed + f"cleanup_state={state}; exit 7", 7, failure=fault)
+    assert "shared restart withheld" in errors and not any(call.endswith(" shared") for call in calls)
+    if fault != "daemon-reload":
+        assert "rm gate" not in calls and "disable cleanup" not in calls
 assert recover(armed + "exit 8", 8)[0] == clean
 assert recover(armed + "lookup_status=2; exit 8", 8)[0] == clean[:2] + clean[7:]
 for action, diagnostic in (("lookup_status=1", "cannot inspect account"), ("kill_status=2", "pkill job")):
@@ -884,6 +909,8 @@ grep -Fq 'KillMode=control-group' "$PREPARE"
 grep -Fq 'RuntimeMaxSec=45min' "$PREPARE"
 grep -Fq 'Restart=no' "$PREPARE"
 grep -Fq 'RestrictSUIDSGID=true' "$PREPARE"
+grep -Fxq 'Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=$STATE_DIR/job-completed.sh' "$PREPARE"
+grep -Fxq 'ExecStopPost=-+$CLEANUP_HELPER --record-listener-exit $ENROLLMENT_RECEIPT_SHA256' "$PREPARE"
 grep -Fq 'ExecStopPost=+/usr/bin/systemctl --no-block start $CLEANUP_SERVICE' \
   "$PREPARE"
 

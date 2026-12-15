@@ -454,4 +454,16 @@ if runner != f"agi-libkrun-{reviewed_sha}-r{run_id}-a{run_attempt}":
 PY
 # END_WORKFLOW_EVENT_VALIDATOR
 
+# The control account can record admission, but cannot authorize a restart.
+# Only the completed-job hook advances this receipt-bound signal.
+# BEGIN_JOB_ADMISSION_SIGNAL
+for signal in "${RUNNER_METADATA%/*}/.agi-admitted" "${RUNNER_METADATA%/*}/.agi-completed"; do
+  [[ ! -e "$signal" && ! -L "$signal" ]] || fail "existing job lifecycle signal"
+done
+(
+  umask 077
+  set -C
+  printf '%s\n' "$EXPECTED_ENROLLMENT_RECEIPT_SHA256" > "${RUNNER_METADATA%/*}/.agi-admitted"
+) || fail "unable to record job admission"
+# END_JOB_ADMISSION_SIGNAL
 echo "agi_runner_admission=approved"
