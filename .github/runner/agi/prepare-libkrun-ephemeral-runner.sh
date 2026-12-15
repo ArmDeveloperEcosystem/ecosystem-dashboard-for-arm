@@ -289,7 +289,8 @@ done
 for group in "$RUNNER_GROUP" "$JOB_GROUP" "$WORK_GROUP"; do
   require_absent group "$group"
 done
-for path in "$INSTALL_DIR" "/home/$RUNNER_USER" "$STATE_DIR" "$ATTESTER" \
+for path in "$INSTALL_DIR" "/home/$RUNNER_USER" "/home/$JOB_USER" "$STATE_DIR" "$ATTESTER" \
+  /usr/local/libexec/agi-libkrun-config-exec \
   "$ADMISSION_CONFIG" "$ADMISSION_HOOK" "$CLEANUP_HELPER" "$COMMAND_GUARD" \
   "$JOB_SANDBOX" "$JOB_SANDBOX.new" "$SHARED_DROPIN" \
   "/etc/systemd/system/$SERVICE" "/etc/systemd/system/$CLEANUP_SERVICE"; do
@@ -385,6 +386,12 @@ early_rollback() {
   if [[ -e "$EVIDENCE_ROOT" || -L "$EVIDENCE_ROOT" ]]; then
     rollback_if_safe rmdir "$EVIDENCE_ROOT"
   fi
+  if [[ -L "$STATE_DIR" ]]; then
+    rollback_error "refusing symlinked state directory"
+  elif [[ -d "$STATE_DIR" ]]; then
+    rollback_if_safe rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" "$STATE_DIR/restart-shared-runner"
+    rollback_if_safe rmdir "$STATE_DIR"
+  fi
   if [[ "$cleanup_loaded" == true ]]; then
     rollback_if_safe systemctl disable "$CLEANUP_SERVICE"
   fi
@@ -393,12 +400,6 @@ early_rollback() {
     rollback_if_safe rmdir --ignore-fail-on-non-empty "$SHARED_DROPIN_DIR"
   fi
   rollback_if_safe systemctl daemon-reload
-  if [[ -L "$STATE_DIR" ]]; then
-    rollback_error "refusing symlinked state directory"
-  elif [[ -d "$STATE_DIR" ]]; then
-    rollback_if_safe rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" "$STATE_DIR/restart-shared-runner"
-    rollback_if_safe rmdir "$STATE_DIR"
-  fi
   if [[ "$cleanup_armed" == true ]]; then
     rollback_if_safe systemctl enable "$SHARED_SERVICE"
   fi

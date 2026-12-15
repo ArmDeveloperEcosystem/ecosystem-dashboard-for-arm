@@ -617,8 +617,9 @@ assert recover(armed + disarm, 0, True)[0] == ["token"]
 clean = [
     "token", "stop cleanup", "userdel job", "userdel control", "groupdel work",
     "groupdel job", "groupdel control", "rm /home/control", "rm sandbox.new",
-    "rmdir evidence", "disable cleanup", "rm gate", "rmdir dropin", "daemon-reload",
-    "rm state/restart-shared-runner", "rmdir state", "enable shared", "restart shared",
+    "rmdir evidence", "rm state/restart-shared-runner", "rmdir state",
+    "disable cleanup", "rm gate", "rmdir dropin", "daemon-reload",
+    "enable shared", "restart shared",
 ]
 assert recover("exit 7", 7)[0] == clean[:-2]
 assert recover(armed + "exit 8", 8)[0] == clean
@@ -633,6 +634,8 @@ for failure in clean:
         assert "restart shared" not in calls and "restart withheld" in errors, (failure, calls)
     if clean.index(failure) < clean.index("rm state/restart-shared-runner"):
         assert "rm state/restart-shared-runner" not in calls, (failure, calls)
+    if clean.index(failure) <= clean.index("rmdir state"):
+        assert "disable cleanup" not in calls and "rm gate" not in calls, (failure, calls)
     if failure == "rm /home/control":
         assert "rm sandbox.new" in calls and "rm gate" not in calls
 PY
