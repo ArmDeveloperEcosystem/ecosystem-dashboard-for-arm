@@ -643,7 +643,9 @@ def _validate_cleanup_only_receipt(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
+def _bound_receipts(
+    arguments: argparse.Namespace,
+) -> tuple[dict[str, Any], dict[str, Any], str, str]:
     plan_payload, plan_raw = _read_canonical_json(
         arguments.plan_receipt, "operator plan receipt"
     )
@@ -661,6 +663,16 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
         or preparation["runner_group_name"] != plan["runner_group_name"]
     ):
         raise OperatorContractError("preparation receipt is bound to another plan")
+    return (
+        plan, preparation, expected_plan_receipt_sha,
+        hashlib.sha256(preparation_raw).hexdigest(),
+    )
+
+
+def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
+    plan, preparation, expected_plan_receipt_sha, preparation_receipt_sha = (
+        _bound_receipts(arguments)
+    )
     values = _extract_lines(
         arguments.log,
         {
@@ -720,7 +732,6 @@ def _validated_lifecycle(arguments: argparse.Namespace) -> dict[str, Any]:
         != preparation["runner_registration_id"]
     ):
         raise OperatorContractError("cleanup attestation contradicts finalization output")
-    preparation_receipt_sha = hashlib.sha256(preparation_raw).hexdigest()
     return {
         "cleanup_attestation_path": str(arguments.cleanup_attestation),
         "cleanup_attestation_sha256": observed_cleanup_sha,
@@ -770,6 +781,158 @@ def create_cleanup_only_receipt(arguments: argparse.Namespace) -> None:
     }
     _validate_cleanup_only_receipt(receipt)
     _write_new_json(arguments.output, receipt)
+
+
+def _snapshot(path: Path) -> dict[str, Any]:
+    raw = _read_regular_file(path, "GitHub snapshot", MAX_JSON_BYTES)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError) as error:
+        raise OperatorContractError("invalid GitHub snapshot") from error
+    if not isinstance(data, dict):
+        raise OperatorContractError("expected a GitHub object")
+    return data
+
+
+def _complete_rows(path: Path, key: str) -> list[dict[str, Any]]:
+    data = _snapshot(path)
+    rows = data.get(key)
+    if (
+        not isinstance(rows, list)
+        or type(data.get("total_count")) is not int
+        or len(rows) != data["total_count"]
+        or any(
+            not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
+            for row in rows
+        )
+        or len({row["id"] for row in rows}) != len(rows)
+    ):
+        raise OperatorContractError(f"incomplete or ambiguous {key} response")
+    return rows
+
+
+def _matches(row: dict[str, Any], **fields: Any) -> bool:
+    # Missing fields and JSON booleans must not pass as null and numeric IDs.
+    return all(
+        k in row and type(row[k]) is type(v) and row[k] == v
+        for k, v in fields.items()
+    )
+
+
+def _check_cancelled_jobs(
+    arguments: argparse.Namespace, plan: dict[str, Any], registration: int, repository_id: int,
+) -> None:
+    run = _snapshot(arguments.run)
+    common = {
+        "head_branch": "main", "head_sha": plan["repository_sha"],
+        "run_attempt": int(plan["run_attempt"]), "status": "completed",
+    }
+    expected_run = {
+        **common, "id": int(plan["run_id"]), "conclusion": "cancelled",
+        "event": "workflow_dispatch", "path": ".github/workflows/agi-cohort-dispatch.yml",
+    }
+    if (
+        not _matches(run, **expected_run)
+        or any(
+            not isinstance(run.get(k), dict)
+            or not _matches(run[k], id=repository_id, full_name=REPOSITORY)
+            for k in ("repository", "head_repository")
+        )
+    ):
+        raise OperatorContractError("not the latest cancelled upstream attempt")
+
+    agi = "Queue protected AGI sidecar at reviewed SHA / agi-libkrun"
+    expected_jobs = {
+        "Validate immutable canary-001 dispatch plan": "success",
+        "Run Ubuntu 24.04 Arm reference at reviewed SHA / ubuntu-libkrun": "success",
+        agi: "cancelled",
+        "Verify Ubuntu and AGI commit bindings": "cancelled",
+    }
+    jobs = _complete_rows(arguments.jobs, "jobs")
+    if (
+        any(not isinstance(job.get("name"), str) for job in jobs)
+        or len(jobs) != len(expected_jobs)
+        or {job["name"] for job in jobs} != set(expected_jobs)
+    ):
+        raise OperatorContractError("unexpected job set")
+    empty = dict(runner_id=0, runner_name="", runner_group_id=0, runner_group_name="")
+    for job in jobs:
+        name = job["name"]
+        expected = {**common, "run_id": run["id"], "conclusion": expected_jobs[name]}
+        label = plan["runner_label"] if name == agi else "ubuntu-24.04-arm"
+        if not _matches(job, labels=[label], **expected):
+            raise OperatorContractError("job does not match the reviewed attempt")
+        if expected_jobs[name] == "success":
+            if (
+                not _matches(job, runner_group_name="GitHub Actions", runner_group_id=0)
+                or type(job.get("runner_id")) is not int or job["runner_id"] <= 0
+                or job["runner_id"] == registration
+                or job.get("runner_name") != f"GitHub Actions {job['runner_id']}"
+                or not isinstance(job.get("steps"), list) or not job["steps"]
+            ):
+                raise OperatorContractError("unexpected hosted assignment")
+        elif job.get("steps") != [] or not (
+            _matches(job, **empty) or _matches(job, **dict.fromkeys(empty))
+        ):
+            raise OperatorContractError("cancelled job assignment or steps are not empty")
+
+
+def _check_registration(path: Path, plan: dict[str, Any], registration: int) -> None:
+    found = False
+    for row in _complete_rows(path, "runners"):
+        labels = row.get("labels")
+        if (
+            not isinstance(row.get("name"), str) or not isinstance(labels, list)
+            or any(not isinstance(v, dict) or not isinstance(v.get("name"), str) for v in labels)
+        ):
+            raise OperatorContractError("malformed runner identity")
+        names = [v["name"].casefold() for v in labels]
+        if row["id"] != registration:
+            if row["name"].casefold() == plan["runner_name"] or plan["runner_label"] in names:
+                raise OperatorContractError("ambiguous runner name or label")
+            continue
+        if (
+            not _matches(row, name=plan["runner_name"], status="offline", busy=False)
+            or len(labels) != 1
+            or not _matches(labels[0], name=plan["runner_label"], type="custom")
+        ):
+            raise OperatorContractError("expected one exact offline, idle registration")
+        found = True
+    if not found:
+        raise OperatorContractError("registration missing from inventory")
+
+
+def review_cancelled(arguments: argparse.Namespace) -> None:
+    """Diagnostic only. A GitHub snapshot cannot attest host cleanup."""
+    plan, prep, _, _ = _bound_receipts(arguments)
+    registration = int(prep["runner_registration_id"])
+    group = _snapshot(arguments.group)
+    workflows = group.get("selected_workflows")
+    repositories = _complete_rows(arguments.repositories, "repositories")
+    if (
+        not _matches(
+            group, id=int(plan["runner_group_id"]), name=RUNNER_GROUP,
+            restricted_to_workflows=True, visibility="selected", allows_public_repositories=True,
+        )
+        or not isinstance(workflows, list) or not all(isinstance(w, str) for w in workflows)
+        or sorted(workflows) != [
+            f"{REPOSITORY}/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main",
+            f"{REPOSITORY}/.github/workflows/agi-libkrun-validation.yml@refs/heads/main",
+        ]
+        or len(repositories) != 1 or repositories[0].get("full_name") != REPOSITORY
+    ):
+        raise OperatorContractError("unexpected group identity or access policy")
+    _check_cancelled_jobs(arguments, plan, registration, repositories[0]["id"])
+    # Two independent GETs can have identical content, but must not reuse a file.
+    if arguments.group_runners.samefile(arguments.org_runners):
+        raise OperatorContractError("group and organization require separate snapshots")
+    _check_registration(arguments.group_runners, plan, registration)
+    _check_registration(arguments.org_runners, plan, registration)
+    print(canonical_json({
+        "run_id": plan["run_id"], "run_attempt": plan["run_attempt"],
+        "runner_registration_id": prep["runner_registration_id"],
+        "status": "owner-review-required", "cleanup_verified": False, "publishable": False,
+    }))
 
 
 def read_field(arguments: argparse.Namespace) -> None:
@@ -839,6 +1002,16 @@ def _parser() -> argparse.ArgumentParser:
     cleanup_only.add_argument("--run-conclusion", required=True)
     cleanup_only.add_argument("--output", type=Path, required=True)
     cleanup_only.set_defaults(handler=create_cleanup_only_receipt)
+
+    review = commands.add_parser(
+        "review-cancelled", help="compare read-only GitHub snapshots; never issue a receipt"
+    )
+    for option in (
+        "plan-receipt", "preparation-receipt", "run", "jobs",
+        "group", "repositories", "group-runners", "org-runners",
+    ):
+        review.add_argument(f"--{option}", type=Path, required=True)
+    review.set_defaults(handler=review_cancelled)
 
     field = commands.add_parser("field", help="read one validated scalar field")
     field.add_argument("--receipt", type=Path, required=True)

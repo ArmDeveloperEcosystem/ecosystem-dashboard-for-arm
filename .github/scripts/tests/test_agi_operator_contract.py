@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -88,6 +90,63 @@ def _plan(repository_sha: str = SHA) -> dict[str, object]:
         "plan_sha256": hashlib.sha256(
             contract.canonical_json(body).encode("ascii")
         ).hexdigest(),
+    }
+
+
+def _cancelled_snapshots() -> dict[str, dict]:
+    common = {
+        "head_branch": "main", "head_sha": SHA,
+        "run_attempt": int(RUN_ATTEMPT), "status": "completed",
+    }
+    repository = {"id": 1, "full_name": contract.REPOSITORY}
+    job = {**common, "run_id": int(RUN_ID), "labels": ["ubuntu-24.04-arm"]}
+    hosted = {
+        **job, "conclusion": "success", "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions", "runner_id": 123,
+        "runner_name": "GitHub Actions 123", "steps": [{"name": "Set up job"}],
+    }
+    cancelled = {**job, "conclusion": "cancelled", "steps": []}
+    unassigned = {
+        "runner_id": 0, "runner_name": "", "runner_group_id": 0, "runner_group_name": "",
+    }
+    jobs = [
+        {**hosted, "id": 1, "name": "Validate immutable canary-001 dispatch plan"},
+        {
+            **hosted, "id": 2,
+            "name": "Run Ubuntu 24.04 Arm reference at reviewed SHA / ubuntu-libkrun",
+        },
+        {
+            **cancelled, **unassigned, "id": 3, "labels": [LABEL],
+            "name": "Queue protected AGI sidecar at reviewed SHA / agi-libkrun",
+        },
+        {
+            **cancelled, **dict.fromkeys(unassigned), "id": 4,
+            "name": "Verify Ubuntu and AGI commit bindings",
+        },
+    ]
+    runner = {
+        "id": int(REGISTRATION_ID), "name": NAME, "status": "offline", "busy": False,
+        "labels": [{"name": LABEL, "type": "custom"}],
+    }
+    other = {**runner, "id": 999, "name": "other", "labels": []}
+    return {
+        "run": {
+            **common, "id": int(RUN_ID), "conclusion": "cancelled",
+            "event": "workflow_dispatch", "path": ".github/workflows/agi-cohort-dispatch.yml",
+            "repository": repository, "head_repository": repository,
+        },
+        "jobs": {"total_count": len(jobs), "jobs": jobs},
+        "group": {
+            "id": int(GROUP_ID), "name": contract.RUNNER_GROUP, "visibility": "selected",
+            "restricted_to_workflows": True, "allows_public_repositories": True,
+            "selected_workflows": [
+                f"{contract.REPOSITORY}/.github/workflows/{name}.yml@refs/heads/main"
+                for name in ("agi-cohort-dispatch", "agi-libkrun-validation")
+            ],
+        },
+        "repositories": {"total_count": 1, "repositories": [repository]},
+        "group-runners": {"total_count": 1, "runners": [runner]},
+        "org-runners": {"total_count": 2, "runners": [runner.copy(), other]},
     }
 
 
@@ -266,6 +325,100 @@ class OperatorContractTests(unittest.TestCase):
             cleanup_arguments.output = root / "invalid-cleanup-receipt.json"
             with self.assertRaises(contract.OperatorContractError):
                 contract.create_cleanup_only_receipt(cleanup_arguments)
+
+    def _review_cancelled_cli(
+        self, snapshots: dict, expected_exit: int, *, reuse_inventory: bool = False,
+    ) -> str:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plan = self._create_plan_receipt(root)
+            preparation = self._create_preparation_receipt(root, plan)
+            argv = [
+                "agi_operator_contract.py", "review-cancelled",
+                "--plan-receipt", str(plan), "--preparation-receipt", str(preparation),
+            ]
+            for option, payload in snapshots.items():
+                path = root / f"{option}.json"
+                if isinstance(payload, str):
+                    path.write_text(payload, encoding="utf-8")
+                else:
+                    _write_canonical(path, payload)
+                argv.extend((f"--{option}", str(path)))
+            if reuse_inventory:
+                argv[argv.index("--org-runners") + 1] = str(root / "group-runners.json")
+            inputs = set(root.iterdir())
+            with (
+                mock.patch.object(sys, "argv", argv),
+                redirect_stdout(io.StringIO()) as stdout,
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(contract.main(), expected_exit, stderr.getvalue())
+            self.assertEqual(set(root.iterdir()), inputs)
+            return stdout.getvalue()
+
+    def test_review_cancelled_is_not_a_cleanup_receipt(self) -> None:
+        output = self._review_cancelled_cli(_cancelled_snapshots(), 0)
+        expected = {
+            "run_id": RUN_ID, "run_attempt": RUN_ATTEMPT,
+            "runner_registration_id": REGISTRATION_ID,
+            "status": "owner-review-required", "cleanup_verified": False, "publishable": False,
+        }
+        self.assertEqual(output, contract.canonical_json(expected) + "\n")
+
+    def test_review_requires_independent_inventory_files(self) -> None:
+        snapshots = _cancelled_snapshots()
+        snapshots["org-runners"] = snapshots["group-runners"]
+        self._review_cancelled_cli(snapshots, 0)
+        self.assertEqual(self._review_cancelled_cli(snapshots, 1, reuse_inventory=True), "")
+
+    def test_review_cancelled_rejects_inconsistent_snapshots_without_output(self) -> None:
+        snapshots = _cancelled_snapshots()
+        run, group = snapshots["run"], snapshots["group"]
+        hosted, _, agi, verify = snapshots["jobs"]["jobs"]
+        runner = snapshots["group-runners"]["runners"][0]
+        org = snapshots["org-runners"]
+        registered, other = org["runners"]
+        workflows = group["selected_workflows"]
+        reused = {
+            "runner_id": int(REGISTRATION_ID), "runner_name": f"GitHub Actions {REGISTRATION_ID}",
+        }
+        cases = (
+            ("wrong run", run, {"id": int(RUN_ID) + 1}),
+            ("not cancelled", run, {"conclusion": "failure"}),
+            ("wrong SHA", run, {"head_sha": "b" * 40}),
+            ("fork", run, {"head_repository": {"full_name": "fork/repo"}}),
+            ("wrong repo ID", run, {"repository": {**run["repository"], "id": 2}}),
+            ("wrong head ID", run, {"head_repository": {**run["repository"], "id": True}}),
+            ("later attempt", run, {"run_attempt": 2}),
+            ("mixed attempts", agi, {"run_attempt": 2}),
+            ("wrong job label", agi, {"labels": [NAME]}),
+            ("protected runner on hosted job", hosted, reused),
+            ("hosted job without steps", hosted, {"steps": []}),
+            ("assigned", agi, {"runner_id": int(REGISTRATION_ID)}),
+            ("boolean zero", agi, {"runner_id": False}),
+            ("mixed null and empty", verify, {"runner_name": ""}),
+            ("started", agi, {"steps": [{"name": "Set up job"}]}),
+            ("wrong registration", runner, {"id": 999}),
+            ("non-custom label", runner, {"labels": [{"name": LABEL, "type": "read-only"}]}),
+            ("online", runner, {"status": "online"}),
+            ("busy", registered, {"busy": True}),
+            ("partial inventory", org, {"total_count": 3}),
+            ("missing registration", org, {"total_count": 1, "runners": [other]}),
+            ("name alias", other, {"name": NAME.upper()}),
+            ("label alias", other, {"labels": [{"name": LABEL.upper(), "type": "custom"}]}),
+            ("wrong group", group, {"id": int(GROUP_ID) + 1}),
+            ("unrestricted", group, {"restricted_to_workflows": False}),
+            ("wrong ref", group, {"selected_workflows": [workflows[0], workflows[1] + "2"]}),
+            ("wrong repo", snapshots["repositories"], {
+                "repositories": [{"id": 1, "full_name": "other/repo"}],
+            }),
+            ("malformed row", org, {"runners": [registered, None]}),
+            ("truncated JSON", snapshots, {"run": "{"}),
+            ("duplicate key", snapshots, {"run": '{"id":0,' + contract.canonical_json(run)[1:]}),
+        )
+        for case, target, changes in cases:
+            with self.subTest(case=case), mock.patch.dict(target, changes):
+                self.assertEqual(self._review_cancelled_cli(snapshots, 1), "")
 
     def test_runner_name_is_deterministic_and_bounded_for_long_labels(self) -> None:
         observed_sha = "728a4941ddd6e25c4f98bccc5a430b281580033f"
