@@ -950,22 +950,38 @@ class AgiFinalizeEvidenceTests(unittest.TestCase):
     def test_same_size_input_mutation_during_read_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             fixture = self.fixture(directory)
+            before = fixture.bundle_path.stat()
+            replacement = bundle()
+            replacement["inputs"]["agi_raw_result"]["result"]["duration_seconds"] += 1
+            rewritten = canonical_bytes(replacement)
+            self.assertEqual(before.st_size, len(rewritten))
+            real_fstat, real_lstat = os.fstat, os.lstat
             original_read = finalizer.os.read
             mutated = False
+
+            # Keep the bundle's metadata fixed, but leave the other inputs alone.
+            def same_tick_stat(target: int | Path) -> os.stat_result:
+                current = real_fstat(target) if isinstance(target, int) else real_lstat(target)
+                return before if os.path.samestat(before, current) else current
 
             def racing_read(descriptor: int, count: int) -> bytes:
                 nonlocal mutated
                 chunk = original_read(descriptor, count)
                 if chunk and not mutated:
+                    with fixture.bundle_path.open("r+b") as stream:
+                        stream.write(rewritten)
                     mutated = True
-                    raw = bytearray(fixture.bundle_path.read_bytes())
-                    raw[-2] = ord(" ") if raw[-2] != ord(" ") else ord("x")
-                    fixture.bundle_path.write_bytes(bytes(raw))
                 return chunk
 
-            with mock.patch.object(finalizer.os, "read", side_effect=racing_read):
+            with (
+                mock.patch.object(finalizer.os, "fstat", same_tick_stat),
+                mock.patch.object(finalizer.os, "lstat", same_tick_stat),
+                mock.patch.object(finalizer.os, "read", side_effect=racing_read),
+            ):
                 with self.assertRaisesRegex(finalizer.FinalizationError, "changed"):
                     fixture.finalize()
+            self.assertEqual(rewritten, fixture.bundle_path.read_bytes())
+            self.assert_no_partial_publication(fixture)
 
     def test_existing_output_directory_collision_is_preserved(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:

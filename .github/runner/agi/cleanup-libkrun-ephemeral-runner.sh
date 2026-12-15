@@ -36,11 +36,46 @@ if [[ "$INSTALL_DIR" != /opt/actions-runner-libkrun \
   exit 1
 fi
 
+# BEGIN_LISTENER_EXIT
+# systemd supplies these values to ExecStopPost, not to the cleanup unit.
+# Never wait for the lifecycle lock here: its owner may be stopping us.
+record_listener_exit() {
+  local digest=$1 marker=$STATE_DIR/listener-exited
+  [[ ${SERVICE_RESULT:-} == success && ${EXIT_CODE:-} == exited && ${EXIT_STATUS:-} == 0 ]] \
+    || return 0
+  [[ "$digest" =~ ^[a-f0-9]{64}$ && -d "$STATE_DIR" && ! -L "$STATE_DIR" \
+    && "$(stat -c '%u:%g:%a' -- "$STATE_DIR")" == 0:0:711 \
+    && ! -e "$marker" && ! -L "$marker" ]] || return 1
+  ( umask 077; set -C; printf '%s\n' "$digest" > "$marker" )
+}
+if (( $# )); then
+  [[ $# == 2 && $1 == --record-listener-exit ]] || exit 1
+  record_listener_exit "$2"
+  exit $?
+fi
+# END_LISTENER_EXIT
+
 exec 9>"$LOCK_FILE"
 if ! flock -w 30 9; then
   echo "Cleanup lock remained busy for 30 seconds; refusing to report success." >&2
   exit 1
 fi
+
+# BEGIN_PREPARATION_GATE
+# ExecStopPost and boot can both request cleanup without the preparing shell.
+# An incomplete preparation permits stopping the listener, never teardown.
+restart_marker="$STATE_DIR/restart-shared-runner"
+if [[ ! -d "$STATE_DIR" || -L "$STATE_DIR" \
+  || "$(stat -c '%u:%g:%a' -- "$STATE_DIR")" != 0:0:711 \
+  || ! -f "$restart_marker" || -L "$restart_marker" \
+  || "$(stat -c '%u:%g:%a:%h:%s' -- "$restart_marker")" != 0:0:600:1:0 \
+  || -e "$STATE_DIR/before-registration" || -L "$STATE_DIR/before-registration" \
+  || -e "$STATE_DIR/registration-pending" || -L "$STATE_DIR/registration-pending" ]]; then
+  systemctl stop "$SERVICE" || echo "Unable to confirm the one-job service stopped." >&2
+  echo "Preparation not confirmed; shared restart withheld. Preserve state for owner review." >&2
+  exit 1
+fi
+# END_PREPARATION_GATE
 
 failures=()
 claim_failures=()
@@ -66,8 +101,8 @@ load_admission_config() {
   )
   [[ -f "$ADMISSION_CONFIG" && ! -L "$ADMISSION_CONFIG" && -r "$ADMISSION_CONFIG" ]] \
     || return 1
-  metadata=$(stat -c '%u:%a:%d:%i:%s' "$ADMISSION_CONFIG") || return 1
-  [[ "$metadata" == 0:600:* || "$metadata" == 0:640:* ]] || return 1
+  metadata=$(stat -c '%u:%a:%h:%d:%i:%s' "$ADMISSION_CONFIG") || return 1
+  [[ "$metadata" == 0:600:1:* || "$metadata" == 0:640:1:* ]] || return 1
   size=${metadata##*:}
   [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 && "$size" -le 8192 ]] || return 1
 
@@ -109,10 +144,13 @@ load_admission_config() {
     ((index += 1))
   done < "$ADMISSION_CONFIG"
   [[ "$index" -eq "${#expected_keys[@]}" ]] || return 1
-  [[ "$(stat -c '%u:%a:%d:%i:%s' "$ADMISSION_CONFIG")" == "$metadata" ]] || return 1
+  [[ "$(stat -c '%u:%a:%h:%d:%i:%s' "$ADMISSION_CONFIG")" == "$metadata" ]] || return 1
   [[ "$CONFIG_SCHEMA" == arm-dashboard-agi-admission && "$CONFIG_VERSION" == 3 ]] \
     || return 1
-  [[ "$EXPECTED_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ \
+  [[ "$EXPECTED_REPOSITORY" == ArmDeveloperEcosystem/ecosystem-dashboard-for-arm \
+    && "$EXPECTED_WORKFLOW_REF" == "$EXPECTED_REPOSITORY/.github/workflows/agi-cohort-dispatch.yml@refs/heads/main" \
+    && "$EXPECTED_REF" == refs/heads/main && "$EXPECTED_EVENT" == workflow_dispatch \
+    && "$EXPECTED_JOB" == test-libkrun \
     && "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]] || return 1
   local runner_name_digest derived_runner_name
   runner_name_digest=$(printf \
@@ -152,7 +190,11 @@ if ! load_admission_config; then
 fi
 
 validate_enrollment_receipt() {
-  /usr/bin/python3 - \
+  [[ -d "$EVIDENCE_ROOT" && ! -L "$EVIDENCE_ROOT" \
+    && "$(stat -c '%u:%g:%a' -- "$EVIDENCE_ROOT")" == 0:0:711 \
+    && -d "$EXPECTED_EVIDENCE_DIRECTORY" && ! -L "$EXPECTED_EVIDENCE_DIRECTORY" \
+    && "$(stat -c '%u:%a' -- "$EXPECTED_EVIDENCE_DIRECTORY")" == 0:710 ]] || return 1
+  /usr/bin/python3 -I -S - \
     "$EXPECTED_ENROLLMENT_RECEIPT" "$EXPECTED_ENROLLMENT_RECEIPT_SHA256" \
     "$EXPECTED_REPOSITORY" "$EXPECTED_SHA" "$EXPECTED_WORKFLOW_REF" \
     "$EXPECTED_REF" "$EXPECTED_EVENT" "$EXPECTED_JOB" "$EXPECTED_RUNNER_NAME" \
@@ -163,6 +205,7 @@ validate_enrollment_receipt() {
     "$EXPECTED_TEST_SCOPE_DIGEST" "$EXPECTED_HOST_IDENTITY_DIGEST" \
     "$EXPECTED_SOURCE_CERTIFICATE_ANCHOR" "$EXPECTED_CLEANUP_CERTIFICATE" \
     "$EXPECTED_CLEANUP_ATTESTATION" <<'PY'
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -180,7 +223,7 @@ import sys
 before = os.lstat(path)
 if not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or stat.S_IMODE(before.st_mode) != 0o444:
     raise SystemExit(1)
-if before.st_size <= 0 or before.st_size > 32768:
+if before.st_nlink != 1 or before.st_size <= 0 or before.st_size > 32768:
     raise SystemExit(1)
 flags = os.O_RDONLY | os.O_CLOEXEC
 if hasattr(os, "O_NOFOLLOW"):
@@ -220,6 +263,14 @@ keys = {
     "workflow_digest", "workflow_ref",
 }
 if not isinstance(payload, dict) or set(payload) != keys:
+    raise SystemExit(1)
+if type(payload["version"]) is not int:
+    raise SystemExit(1)
+try:
+    enrolled = datetime.strptime(payload["enrolled_at"], "%Y-%m-%dT%H:%M:%SZ")
+except (TypeError, ValueError):
+    raise SystemExit(1)
+if enrolled.strftime("%Y-%m-%dT%H:%M:%SZ") != payload["enrolled_at"]:
     raise SystemExit(1)
 canonical = (
     json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n"
@@ -268,21 +319,67 @@ fi
 
 read_local_runner_registration_id() {
 # BEGIN_CLEANUP_RUNNER_METADATA_VALIDATOR
-  /usr/bin/python3 - "$INSTALL_DIR/.runner" "${EXPECTED_RUNNER_NAME:-}" <<'PY'
+  /usr/bin/python3 -I -S - "$INSTALL_DIR/.runner" "$EXPECTED_RUNNER_NAME" \
+    "$1" "$STATE_DIR" "$EXPECTED_ENROLLMENT_RECEIPT_SHA256" <<'PY'
 import json
 import os
 import stat
 import sys
 
-path, expected_name = sys.argv[1:]
-before = os.lstat(path)
-if not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600:
+path, expected_name, control_uid, state, digest = sys.argv[1:]
+control_uid = int(control_uid)
+install = os.path.dirname(path)
+parent = os.lstat(install)
+if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != control_uid or parent.st_mode & 0o022:
+    raise SystemExit(1)
+
+def signal_present(filename, owner):
+    try:
+        before = os.lstat(filename)
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600
+            or before.st_uid != owner or before.st_nlink != 1 or before.st_size != 65):
+        raise SystemExit(1)
+    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if (not os.path.samestat(before, os.fstat(fd))
+                or os.read(fd, 66) != (digest + "\n").encode("ascii")
+                or not os.path.samestat(before, os.lstat(filename))):
+            raise SystemExit(1)
+    finally:
+        os.close(fd)
+    return True
+
+exited = signal_present(os.path.join(state, "listener-exited"), os.geteuid())
+admitted = signal_present(os.path.join(install, ".agi-admitted"), control_uid)
+completed = signal_present(os.path.join(install, ".agi-completed"), control_uid)
+if admitted and completed:
+    raise SystemExit(1)
+
+try:
+    before = os.lstat(path)
+except FileNotFoundError:
+    # Only ENOENT at the original lookup can be normal self-removal. Never
+    # downgrade an invalid file, dangling link, or subsequent read failure.
+    if not (exited and completed):
+        raise SystemExit(1)
+    for name in (".credentials", ".credentials_rsaparams",
+                 ".credentials_migrated", ".runner_migrated", ".runner"):
+        try:
+            os.lstat(os.path.join(install, name))
+        except FileNotFoundError:
+            continue
+        raise SystemExit(1)
+    print("completed")
+    raise SystemExit(0)
+
+if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600
+        or before.st_uid != control_uid or before.st_nlink != 1):
     raise SystemExit(1)
 if before.st_size <= 0 or before.st_size > 65536:
     raise SystemExit(1)
-flags = os.O_RDONLY | os.O_CLOEXEC
-if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
+flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 descriptor = os.open(path, flags)
 try:
     opened = os.fstat(descriptor)
@@ -313,7 +410,9 @@ except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
 registration_id = payload.get("agentId")
 if isinstance(registration_id, bool) or not isinstance(registration_id, int) or registration_id <= 0:
     raise SystemExit(1)
-if payload.get("agentName") != expected_name:
+if (payload.get("agentName") != expected_name or payload.get("ephemeral", True) is not True
+        or payload.get("gitHubUrl") != "https://github.com/ArmDeveloperEcosystem"
+        or payload.get("workFolder") != "_work"):
     raise SystemExit(1)
 after = os.lstat(path)
 if (after.st_dev, after.st_ino, after.st_size) != (
@@ -326,13 +425,6 @@ print(registration_id)
 PY
 # END_CLEANUP_RUNNER_METADATA_VALIDATOR
 }
-
-ACTUAL_RUNNER_REGISTRATION_ID=$(read_local_runner_registration_id) \
-  || ACTUAL_RUNNER_REGISTRATION_ID=
-if [[ -z "$ACTUAL_RUNNER_REGISTRATION_ID" \
-  || "${EXPECTED_RUNNER_REGISTRATION_ID:-}" != "$ACTUAL_RUNNER_REGISTRATION_ID" ]]; then
-  record_claim_failure "local runner registration ID does not match preparation"
-fi
 
 read_host_identity_digest() {
   local machine_id boot_id digest
@@ -369,7 +461,7 @@ if [[ -z "$job_uid" ]]; then
   record_claim_failure "package job UID is unavailable"
 fi
 
-systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+systemctl stop "$SERVICE" >/dev/null 2>&1 || record_failure "cannot confirm one-job service stop"
 systemctl disable "$SERVICE" >/dev/null 2>&1 || true
 if systemctl is-active --quiet "$SERVICE"; then
   record_failure "ephemeral runner service remains active after stop"
@@ -417,6 +509,24 @@ if [[ -n "$job_uid" ]]; then
   done
 fi
 
+# BEGIN_LOCAL_REGISTRATION_GATE
+# Inspect the control-owned files only after stopping the listener. The root
+# admission, receipt and same-boot checks remain mandatory for both outcomes.
+if (( ${#claim_failures[@]} == 0 && ${#failures[@]} == 0 )); then
+  if ! control_uid=$(id -u "$CONTROL_USER") || [[ ! "$control_uid" =~ ^[1-9][0-9]{0,9}$ ]] \
+    || ! registration=$(read_local_runner_registration_id "$control_uid") \
+    || [[ "$registration" != "$EXPECTED_RUNNER_REGISTRATION_ID" && "$registration" != completed ]]; then
+    record_claim_failure "local runner registration or completed-job evidence does not match preparation"
+  fi
+fi
+# END_LOCAL_REGISTRATION_GATE
+# BEGIN_CLEANUP_EVIDENCE_GATE
+if [[ "${#claim_failures[@]}" -ne 0 ]]; then
+  printf 'cleanup_attestation_failure=%s\n' "${claim_failures[@]}" >&2
+  echo "Cleanup evidence incomplete; shared restart withheld. Preserve state for owner review." >&2
+  exit 1
+fi
+# END_CLEANUP_EVIDENCE_GATE
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
@@ -453,14 +563,6 @@ rm -f \
   "$ADMISSION_HOOK" "$ADMISSION_CONFIG" "$JOB_SANDBOX" "$COMMAND_GUARD" "$CONFIG_EXEC" \
   || record_failure "unable to remove root-owned runner boundary files"
 
-restart_required=false
-if [[ -e "$STATE_DIR/restart-shared-runner" ]]; then
-  restart_required=true
-fi
-if [[ "$restart_required" != true ]]; then
-  record_failure "the permanent runner recovery marker is missing"
-fi
-
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
@@ -468,8 +570,16 @@ if [[ "${#failures[@]}" -ne 0 ]]; then
   exit 1
 fi
 
-rm -rf --one-file-system "$STATE_DIR" || record_failure "unable to remove ephemeral state"
-if [[ -e "$STATE_DIR" ]]; then
+if [[ ! -d "$STATE_DIR" || -L "$STATE_DIR" || ! -f "$restart_marker" || -L "$restart_marker" ]]; then
+  record_failure "ephemeral state changed during cleanup"
+else
+  if ! rm -f "$STATE_DIR/job-uid" "$STATE_DIR/job-account-created" \
+    "$STATE_DIR/job-completed.sh" "$STATE_DIR/listener-exited" "$restart_marker" \
+    || ! rmdir "$STATE_DIR"; then
+    record_failure "unable to remove ephemeral state"
+  fi
+fi
+if [[ -e "$STATE_DIR" || -L "$STATE_DIR" ]]; then
   record_failure "ephemeral state remains after cleanup"
 fi
 
@@ -498,12 +608,6 @@ systemctl --no-block start "$SHARED_SERVICE" \
 if [[ "${#failures[@]}" -ne 0 ]]; then
   printf 'ephemeral_runner_cleanup=failure\n' >&2
   printf 'cleanup_failure=%s\n' "${failures[@]}" >&2
-  exit 1
-fi
-
-if [[ "${#claim_failures[@]}" -ne 0 ]]; then
-  printf 'ephemeral_runner_cleanup=complete_without_attestation\n' >&2
-  printf 'cleanup_attestation_failure=%s\n' "${claim_failures[@]}" >&2
   exit 1
 fi
 

@@ -393,7 +393,20 @@ def parse_json_bytes(raw: bytes, label: str) -> object:
     return payload
 
 
-def load_json(path: Path, label: str) -> object:
+def verify_readback(descriptor: int, raw: bytes | bytearray, label: str) -> None:
+    # Same-size rewrites on tmpfs can share both timestamps with the original.
+    offset = 0
+    while offset < len(raw):
+        try:
+            chunk = os.pread(descriptor, min(65_536, len(raw) - offset), offset)
+        except OSError as error:
+            raise ComparisonError(f"cannot recheck {label}") from error
+        if not chunk or chunk != raw[offset : offset + len(chunk)]:
+            raise ComparisonError(f"{label} changed while it was being read")
+        offset += len(chunk)
+
+
+def _read_json_bytes(path: Path, label: str) -> bytes:
     raw_path = os.fspath(path)
     if not raw_path or "\x00" in raw_path:
         raise ComparisonError(f"{label} path is invalid")
@@ -458,6 +471,7 @@ def load_json(path: Path, label: str) -> object:
                 break
             raw.extend(chunk)
 
+        verify_readback(descriptor, raw, label)
         final_opened_status = os.fstat(descriptor)
         try:
             final_path_status = os.lstat(path)
@@ -500,7 +514,11 @@ def load_json(path: Path, label: str) -> object:
         raise ComparisonError(f"cannot read {label}: {error}") from error
     finally:
         os.close(descriptor)
-    return parse_json_bytes(bytes(raw), label)
+    return bytes(raw)
+
+
+def load_json(path: Path, label: str) -> object:
+    return parse_json_bytes(_read_json_bytes(path, label), label)
 
 
 def _decision_group(decision: str) -> str:
@@ -1172,6 +1190,7 @@ def compare_results(
     expected_agi_evidence_sha256: object,
     approved_os_delta_reasons: object,
 ) -> dict[str, Any]:
+    """Bind the exact AGI bytes, or the emitter's canonical JSON plus LF for objects."""
     expected = _trusted_expectations(
         repository_sha=expected_repository_sha,
         ubuntu_workflow_digest=expected_ubuntu_workflow_digest,
@@ -1192,8 +1211,22 @@ def compare_results(
         agi_evidence_digest=expected_agi_evidence_sha256,
         approved_os_delta_reasons=approved_os_delta_reasons,
     )
+    if isinstance(agi_payload, bytes):
+        evidence_bytes = agi_payload
+    else:
+        try:
+            evidence_bytes = (canonical_json(agi_payload) + "\n").encode("ascii")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise ComparisonError("AGI sidecar result is not valid JSON") from error
+    evidence_digest = hashlib.sha256(evidence_bytes).hexdigest()
+    if evidence_digest != expected["agi_evidence_digest"]:
+        raise ComparisonError(
+            "AGI evidence digest does not match the trusted expected value"
+        )
     ubuntu = validate_ubuntu_input(ubuntu_payload)
-    agi, attestation = validate_agi_input(agi_payload)
+    agi, attestation = validate_agi_input(
+        parse_json_bytes(evidence_bytes, "AGI sidecar result")
+    )
     _require_trusted_identity(ubuntu, agi, attestation, expected)
 
     identity_fields = (
@@ -1292,7 +1325,7 @@ def compare_results(
                 "run_attempt": expected["agi_run_attempt"],
                 "job_name": expected["agi_job_name"],
                 "workflow_digest": expected["agi_workflow_digest"],
-                "evidence_sha256": expected["agi_evidence_digest"],
+                "evidence_sha256": evidence_digest,
             },
             "cleanup_certificate_sha256": expected[
                 "cleanup_certificate_digest"
@@ -1508,7 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         arguments = parser.parse_args(raw_arguments)
         comparison = compare_results(
             load_json(arguments.ubuntu_result, "Ubuntu result"),
-            load_json(arguments.agi_result, "AGI sidecar result"),
+            _read_json_bytes(arguments.agi_result, "AGI sidecar result"),
             expected_repository_sha=arguments.expected_repository_sha,
             expected_ubuntu_workflow_digest=(
                 arguments.expected_ubuntu_workflow_digest
