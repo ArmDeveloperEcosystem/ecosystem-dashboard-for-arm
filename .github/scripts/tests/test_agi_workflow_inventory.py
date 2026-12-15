@@ -925,6 +925,25 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                 "runner_migration_required", rows["agi"]["blockers"]
             )
 
+    def test_review_waves_preserve_blockers_and_group_by_batch_and_category(self):
+        rows = [
+            {"batch": 1 + i // 45, "category": "source build", "job": f"test-{i:03}",
+             "blockers": ["runner_migration_required"]}
+            for i in range(966)
+        ]
+        rows[3]["category"] = "hardware/KVM"
+        result = inventory._review_waves({"repository_sha": EXPECTED_SHA, "rows": rows[::-1]})
+        self.assertIs(result["execution_enabled"], False)
+        self.assertIs(result["publishable"], False)
+        self.assertEqual(result["repository_sha"], EXPECTED_SHA)
+        waves = result["waves"]
+        self.assertEqual(waves[0], [rows[3]])
+        self.assertEqual(waves[1], [*rows[:3], *rows[4:6]])
+        self.assertCountEqual([r for wave in waves for r in wave], rows)
+        for wave in waves:
+            self.assertTrue(1 <= len(wave) <= 5)
+            self.assertEqual(len({(r["batch"], r["category"]) for r in wave}), 1)
+
     def test_batch_review_preserves_blockers_and_rejects_inconsistent_batches(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch(
             "orchestration_contract.BATCH_COUNT", 2

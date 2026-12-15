@@ -203,6 +203,11 @@ the slug, source digest, batch, job and blockers to assign one reviewer per
 package. Risk categories are for triage, not permission to run. This file is
 not a cohort manifest or evidence.
 
+Use `--review-waves` instead of `--batch-review` to group the same rows
+into review sets of up to five, sorted by batch, category and job. Each
+set stays within one batch and one category. Blocked packages remain in
+the report. These groups are for planning only, not dispatch inputs.
+
 On a disposable test system with preinstalled tools, a non-root user can run
 `python3 -B .github/scripts/agi_user_space_probe.py --package gzip`
 or substitute `openssl`. These offline diagnostics do not install packages,

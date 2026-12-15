@@ -18,6 +18,8 @@ import subprocess
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -1111,6 +1113,24 @@ def build_batch_review(root: Path, inventory: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _review_waves(review: dict[str, Any]) -> dict[str, Any]:
+    """Partition the verified batch map without changing blockers or admission."""
+    size = 5
+    rows = sorted(review["rows"], key=itemgetter("batch", "category", "job"))
+    waves = []
+    for _, group in groupby(rows, key=itemgetter("batch", "category")):
+        members = list(group)
+        waves.extend(members[i:i + size] for i in range(0, len(members), size))
+    return {
+        "schema": "arm-dashboard-agi-review-waves",
+        "version": 1,
+        "repository_sha": review["repository_sha"],
+        "execution_enabled": False,
+        "publishable": False,
+        "waves": waves,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Emit a deterministic JSON inventory of package workflows."
@@ -1126,10 +1146,16 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="trusted full Git commit SHA expected at repository HEAD",
     )
-    parser.add_argument(
+    reports = parser.add_mutually_exclusive_group()
+    reports.add_argument(
         "--batch-review",
         action="store_true",
         help="verify one-to-one batch coverage and include job names for manual review",
+    )
+    reports.add_argument(
+        "--review-waves",
+        action="store_true",
+        help="group verified rows by batch and category for offline review only",
     )
     return parser
 
@@ -1138,11 +1164,13 @@ def _main(arguments: Sequence[str]) -> int:
     options = _build_parser().parse_args(arguments)
     root = options.repo_root.resolve()
     inventory = build_inventory(root, options.expected_repository_sha)
-    if options.batch_review:
+    if options.batch_review or options.review_waves:
         try:
             inventory = build_batch_review(root, inventory)
         except (ValueError, OSError) as exc:
             raise InventoryError(f"cannot verify batch registrations: {exc}") from exc
+    if options.review_waves:
+        inventory = _review_waves(inventory)
     print(canonical_json(inventory))
     return 0
 
