@@ -747,41 +747,41 @@ def classify_workflow(
     """Classify controlled baseline evidence using the fixed priority order."""
 
     package_job = _classification_job(document) if job is None else job
-    installation, baseline = _controlled_step_groups(package_job)
-    lane_text = (_declared_lane_kind(package_job) or "").casefold()
+    return _classify_job(package_job)[0]
+
+
+def _classify_job(job: Mapping[str, Any]) -> tuple[str, str, bool]:
+    """Return the primary category, install mode and independent isolation need."""
+
+    installation, baseline = _controlled_step_groups(job)
+    lane_text = (_declared_lane_kind(job) or "").casefold()
     install_text = _flatten_text(installation)
     baseline_text = _flatten_text(baseline)
     controlled_text = "\n".join((lane_text, install_text, baseline_text))
-
-    ordered_signals = (
-        ("hardware/KVM", _HARDWARE_PATTERNS),
-        ("desktop/manual", _DESKTOP_PATTERNS),
-    )
-    for category, patterns in ordered_signals:
-        if _matches(controlled_text, patterns):
-            return category
-    if (
-        package_job.get("container")
-        or package_job.get("services")
+    install_mode = _infer_install_mode(install_text)
+    needs_isolation = bool(
+        job.get("container")
+        or job.get("services")
         or _matches(controlled_text, _SERVICE_PATTERNS)
-    ):
-        return "service/container"
+    )
 
-    install_mode = infer_install_mode(package_job)
-    if install_mode == "source build" or _matches(lane_text, _SOURCE_PATTERNS):
-        return "source build"
-    if install_mode == "other" and _matches(baseline_text, _SOURCE_PATTERNS):
-        return "source build"
-    if install_mode == "package manager" or _matches(
+    if _matches(controlled_text, _HARDWARE_PATTERNS):
+        category = "hardware/KVM"
+    elif _matches(controlled_text, _DESKTOP_PATTERNS):
+        category = "desktop/manual"
+    elif needs_isolation:
+        category = "service/container"
+    elif install_mode == "source build" or _matches(lane_text, _SOURCE_PATTERNS):
+        category = "source build"
+    elif install_mode == "other" and _matches(baseline_text, _SOURCE_PATTERNS):
+        category = "source build"
+    elif install_mode == "package manager" or _matches(
         lane_text, _PACKAGE_MANAGER_PATTERNS
     ):
-        return "package manager"
-    return "other"
-
-
-def _install_step_text(job: Mapping[str, Any]) -> str:
-    installation, _ = _controlled_step_groups(job)
-    return _flatten_text(installation)
+        category = "package manager"
+    else:
+        category = "other"
+    return category, install_mode, needs_isolation
 
 
 def _map_declared_install_mode(mode: str) -> str:
@@ -807,7 +807,11 @@ def _map_declared_install_mode(mode: str) -> str:
 def infer_install_mode(job: Mapping[str, Any]) -> str:
     """Infer one stable high-level installation mode from the install step."""
 
-    text = _install_step_text(job)
+    installation, _ = _controlled_step_groups(job)
+    return _infer_install_mode(_flatten_text(installation))
+
+
+def _infer_install_mode(text: str) -> str:
     declared = {
         _map_declared_install_mode(match.group(1))
         for match in _INSTALL_MODE_RE.finditer(text)
@@ -849,7 +853,7 @@ def _lane_kind(job: Mapping[str, Any], category: str) -> str:
 
 
 def _blockers(
-    *, category: str, runner: str, lane_kind: str, install_mode: str, containerized: bool
+    *, category: str, runner: str, lane_kind: str, install_mode: str, needs_isolation: bool
 ) -> list[str]:
     blockers: set[str] = set()
     category_blocker = {
@@ -860,7 +864,7 @@ def _blockers(
     if category_blocker is not None:
         blockers.add(category_blocker)
     # Category priority must not hide independent installation or isolation needs.
-    if category == "service/container" or containerized:
+    if needs_isolation:
         blockers.add("service_or_container_isolation")
     if category == "source build" or install_mode == "source build":
         blockers.add("source_build_toolchain")
@@ -882,8 +886,7 @@ def _workflow_row(
     workflow_sha256: str,
 ) -> dict[str, Any]:
     job, runner = _validate_package_contract(document, path)
-    category = classify_workflow(document, job)
-    install_mode = infer_install_mode(job)
+    category, install_mode, needs_isolation = _classify_job(job)
     lane_kind = _lane_kind(job, category)
     return {
         "path": relative_path,
@@ -899,7 +902,7 @@ def _workflow_row(
             runner=runner,
             lane_kind=lane_kind,
             install_mode=install_mode,
-            containerized=bool(job.get("container") or job.get("services")),
+            needs_isolation=needs_isolation,
         ),
     }
 

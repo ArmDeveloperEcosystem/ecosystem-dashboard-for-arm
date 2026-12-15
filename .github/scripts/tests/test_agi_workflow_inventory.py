@@ -199,6 +199,17 @@ def workflow_document(
     }
 
 
+def workflow_row(document: dict[str, object]) -> dict[str, object]:
+    path = Path(".github/workflows/test-alpha.yml")
+    return inventory._workflow_row(
+        path=path,
+        relative_path=path.as_posix(),
+        slug="alpha",
+        document=document,
+        workflow_sha256="1" * 64,
+    )
+
+
 def write_workflow(
     root: Path,
     slug: str,
@@ -323,14 +334,7 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                 document = workflow_document("alpha", run="apt-get install alpha")
                 job = document["jobs"]["package"]  # type: ignore[index]
                 job.update(fields)
-                path = Path(".github/workflows/test-alpha.yml")
-                row = inventory._workflow_row(
-                    path=path,
-                    relative_path=path.as_posix(),
-                    slug="alpha",
-                    document=document,
-                    workflow_sha256="1" * 64,
-                )
+                row = workflow_row(document)
                 self.assertEqual("service/container", row["category"])
                 self.assertEqual("medium", row["risk_tier"])
                 self.assertIn("service_or_container_isolation", row["blockers"])
@@ -340,7 +344,34 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                     ("xvfb-run true", "desktop/manual"),
                 ):
                     job["steps"][0]["run"] = run
-                    self.assertEqual(expected, inventory.classify_workflow(document))
+                    row = workflow_row(document)
+                    self.assertEqual(expected, row["category"])
+                    self.assertIn("service_or_container_isolation", row["blockers"])
+
+    def test_shell_isolation_survives_higher_priority_categories(self) -> None:
+        common = {"runner_migration_required", "service_or_container_isolation"}
+        for install, test, category, blockers in (
+            (
+                "cmake .; test -e /dev/kvm",
+                "docker run --rm image",
+                "hardware/KVM",
+                {"specialized_hardware_or_kvm", "source_build_toolchain"},
+            ),
+            (
+                "apt-get install alpha; systemctl start alpha",
+                "xvfb-run alpha",
+                "desktop/manual",
+                {"desktop_or_manual_validation", "manual_review_lane"},
+            ),
+        ):
+            with self.subTest(category=category):
+                document = workflow_document("alpha", run=install)
+                steps = document["jobs"]["package"]["steps"]  # type: ignore[index]
+                steps.insert(1, {"id": "test5", "run": test})
+                row = workflow_row(document)
+                self.assertEqual(category, row["category"])
+                self.assertEqual("high", row["risk_tier"])
+                self.assertEqual(sorted(common | blockers), row["blockers"])
 
     def test_broker_start_is_distinct_from_client_or_help(self) -> None:
         document = workflow_document("alpha", run="apt-get install mosquitto")
@@ -369,6 +400,9 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
                 self.assertEqual("package manager", inventory.infer_install_mode(job))
                 self.assertEqual(
                     "package manager", inventory.classify_workflow(document)
+                )
+                self.assertNotIn(
+                    "service_or_container_isolation", workflow_row(document)["blockers"]
                 )
 
     def test_declared_appimage_is_an_artifact_not_a_container(self) -> None:
@@ -965,6 +999,10 @@ class AgiWorkflowInventoryTests(unittest.TestCase):
     def test_snapshot_has_exact_authoritative_package_total(self) -> None:
         result = build_inventory(REPOSITORY_ROOT)
         rows = {row["slug"]: row for row in result["rows"]}
+        for slug in ("openshell", "rabbitmq", "librepcb"):
+            with self.subTest(slug=slug):
+                self.assertEqual("high", rows[slug]["risk_tier"])
+                self.assertIn("service_or_container_isolation", rows[slug]["blockers"])
         for slug in ("smcpp", "submarine"):
             with self.subTest(slug=slug):
                 self.assertEqual("service/container", rows[slug]["category"])
