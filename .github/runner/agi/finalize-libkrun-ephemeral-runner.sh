@@ -120,6 +120,19 @@ if [[ ! -r "$KNOWN_HOSTS_FILE" ]]; then
   exit 1
 fi
 
+# Catch local path mistakes before requesting a one-time remote attestation.
+# The exclusive create and path checks at publication still guard against races.
+python3 - "$LOCAL_ATTESTATION_OUTPUT" <<'PY'
+from pathlib import Path
+import sys
+
+output = Path(sys.argv[1])
+if not output.parent.is_dir() or output.parent.resolve() != output.parent:
+    raise SystemExit("local attestation parent is not a trusted canonical directory")
+if output.exists() or output.is_symlink():
+    raise SystemExit("local attestation output already exists")
+PY
+
 shared_matches=()
 if ! shared_rows=$(
   gh api "repos/$REPOSITORY/actions/runners" --paginate \
