@@ -1,0 +1,131 @@
+name: Arm64 package rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "1-5 exact baseline slugs separated by single spaces (example: gzip expat). Checks Ubuntu 24.04 and 26.04."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-package-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Validate package selection
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'ArmDeveloperEcosystem/ecosystem-dashboard-for-arm' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check out the dispatch commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Plan both Ubuntu releases from the locked manifest
+        id: plan
+        env:
+          REQUESTED_PACKAGES: ${{ inputs.packages }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = ArmDeveloperEcosystem/ecosystem-dashboard-for-arm
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+          matrix=$(python3 .github/scripts/rehearsal/rehearse.py plan)
+          [[ -n "$matrix" && "$matrix" != *$'\n'* && "$matrix" != *$'\r'* ]]
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: ${{ matrix.package }} / Ubuntu ${{ matrix.os }} Arm64
+    needs: plan
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'ArmDeveloperEcosystem/ecosystem-dashboard-for-arm' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Check out the dispatch commit
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        timeout-minutes: 3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install the hash-pinned YAML parser in a Python 3.12 environment
+        id: setup
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee "$RUNNER_TEMP/rehearsal-setup.log") 2>&1
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$GITHUB_SHA"
+          python3.12 -m venv "$RUNNER_TEMP/rehearsal-venv"
+          "$RUNNER_TEMP/rehearsal-venv/bin/python" -m pip install \
+            --disable-pip-version-check \
+            --no-deps \
+            --only-binary=:all: \
+            --require-hashes \
+            --requirement .github/scripts/requirements-exact-run.txt
+          printf '%s\n' "$RUNNER_TEMP/rehearsal-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify rehearsal safeguards
+        run: python3 -B .github/scripts/rehearsal/test_rehearse.py
+
+      - name: Check the package
+        id: check
+        timeout-minutes: 20
+        env:
+          PACKAGE: ${{ matrix.package }}
+          OS_VERSION: ${{ matrix.os }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/rehearsal/rehearse.py check 2>&1 | tee "$RUNNER_TEMP/rehearsal-check.log"
+
+      - name: Preserve logs even if no package report was produced
+        if: always()
+        env:
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_OUTCOME: ${{ steps.setup.outcome }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ./rehearsal-report
+          printf 'sha=%s\ncheckout=%s\nsetup=%s\ncheck=%s\n' \
+            "$GITHUB_SHA" "$CHECKOUT_OUTCOME" "$SETUP_OUTCOME" "$CHECK_OUTCOME" \
+            > ./rehearsal-report/workflow.log
+          for log in "$RUNNER_TEMP/rehearsal-setup.log" "$RUNNER_TEMP/rehearsal-check.log"; do
+            if [[ -f "$log" ]]; then
+              cp -- "$log" ./rehearsal-report/
+            fi
+          done
+
+      - name: Upload cell diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: arm64-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.package }}-ubuntu-${{ matrix.os }}
+          path: ./rehearsal-report
+          if-no-files-found: error
+          retention-days: 7
