@@ -174,8 +174,12 @@ def _verify_repository_state(
         raise InventoryError("repository worktree must be clean")
 
     tracked_raw = _run_git(root, "ls-files", "-z", "--", ".github/workflows")
+    return _git_workflow_paths(tracked_raw)
+
+
+def _git_workflow_paths(raw: bytes) -> frozenset[str]:
     try:
-        tracked = tracked_raw.decode("utf-8").split("\x00")
+        tracked = raw.decode("utf-8").split("\x00")
     except UnicodeDecodeError as exc:
         raise InventoryError("Git returned non-UTF-8 tracked paths") from exc
     if tracked and tracked[-1] == "":
@@ -360,6 +364,7 @@ _SERVICE_PATTERNS = _patterns(
     r"\bk8s\b",
     r"\bhelm\b",
     r"\bsystemctl\b",
+    r"\bmosquitto[ \t]+(?:-v[ \t]+)?-[cdp]\b",
     r"\bdaemon\b",
     r"\bserver\b",
     r"\bcluster\b",
@@ -668,7 +673,11 @@ def _is_install_setup_step(step: Mapping[str, Any]) -> bool:
 
 def _is_excluded_step(step: Mapping[str, Any]) -> bool:
     identifier = step.get("id")
-    if isinstance(identifier, str) and identifier.casefold() in {"test6", "summary"}:
+    if isinstance(identifier, str) and identifier.strip().casefold() in {
+        "test6",
+        "regression",
+        "summary",
+    }:
         return True
     name = step.get("name")
     return (
@@ -686,7 +695,12 @@ def _controlled_step_groups(
     if not isinstance(steps, list):
         return [], []
 
-    mapped_steps = [step for step in steps if isinstance(step, Mapping)]
+    # Exclusions win over a conflicting test number, even for the setup cutoff.
+    mapped_steps = [
+        step
+        for step in steps
+        if isinstance(step, Mapping) and not _is_excluded_step(step)
+    ]
     ordinals = [_baseline_ordinal(step) for step in mapped_steps]
     baseline_indexes = [
         index for index, ordinal in enumerate(ordinals) if ordinal is not None
@@ -698,8 +712,6 @@ def _controlled_step_groups(
     for index, (step, ordinal) in enumerate(zip(mapped_steps, ordinals)):
         if ordinal is not None:
             baseline.append(step)
-        if _is_excluded_step(step):
-            continue
         if ordinal == 1:
             installation.append(step)
             continue
@@ -744,11 +756,16 @@ def classify_workflow(
     ordered_signals = (
         ("hardware/KVM", _HARDWARE_PATTERNS),
         ("desktop/manual", _DESKTOP_PATTERNS),
-        ("service/container", _SERVICE_PATTERNS),
     )
     for category, patterns in ordered_signals:
         if _matches(controlled_text, patterns):
             return category
+    if (
+        package_job.get("container")
+        or package_job.get("services")
+        or _matches(controlled_text, _SERVICE_PATTERNS)
+    ):
+        return "service/container"
 
     install_mode = infer_install_mode(package_job)
     if install_mode == "source build" or _matches(lane_text, _SOURCE_PATTERNS):
@@ -771,6 +788,8 @@ def _map_declared_install_mode(mode: str) -> str:
     normalized = mode.casefold()
     if "source" in normalized or "build" in normalized:
         return "source build"
+    if "appimage" in normalized:
+        return "binary artifact"
     if any(token in normalized for token in ("container", "docker", "image")):
         return "container image"
     if any(
@@ -778,7 +797,7 @@ def _map_declared_install_mode(mode: str) -> str:
         for token in ("package", "apt", "pip", "pypi", "npm", "snap", "conda")
     ):
         return "package manager"
-    if any(token in normalized for token in ("artifact", "binary", "appimage", "tar")):
+    if any(token in normalized for token in ("artifact", "binary", "tar")):
         return "binary artifact"
     if "manual" in normalized:
         return "manual"
@@ -926,15 +945,39 @@ def build_inventory(
     workflow_bytes: list[tuple[str, bytes]] = []
     slug_paths: dict[str, str] = {}
 
-    for path, slug in _candidate_paths(workflows_dir):
+    # A clean index can still omit a committed workflow from a sparse checkout.
+    candidates = _candidate_paths(workflows_dir)
+    discovered = {path.relative_to(root).as_posix() for path, _ in candidates}
+    untracked = discovered - tracked_paths
+    if untracked:
+        raise InventoryError(f"workflow is not tracked by Git: {min(untracked)}")
+    tree_raw = _run_git(
+        root,
+        "ls-tree",
+        "-z",
+        "--name-only",
+        "--full-tree",
+        expected_repository_sha,
+        "--",
+        ".github/workflows/",
+    )
+    committed = {
+        path for path in _git_workflow_paths(tree_raw)
+        if _candidate_slug(Path(path)) is not None
+    }
+    if discovered != committed:
+        raise InventoryError(
+            "workflow candidate set differs from the expected Git tree: "
+            f"{min(discovered ^ committed)}"
+        )
+
+    for path, slug in candidates:
         relative_path = path.relative_to(root).as_posix()
         if slug in slug_paths:
             raise InventoryError(
                 f"duplicate package slug {slug!r} in "
                 f"{slug_paths[slug]} and {relative_path}"
             )
-        if relative_path not in tracked_paths:
-            raise InventoryError(f"workflow is not tracked by Git: {relative_path}")
         committed_raw = _read_committed_workflow_bytes(
             root, expected_repository_sha, relative_path
         )
@@ -989,6 +1032,47 @@ def build_inventory(
     }
 
 
+def build_batch_review(root: Path, inventory: dict[str, Any]) -> dict[str, Any]:
+    """Join the complete inventory to the reviewed batches, never a dispatch plan."""
+    from batch_artifact_attestation import load_registrations
+    from orchestration_contract import BATCH_COUNT, expected_workflow_path
+
+    sha = inventory["repository_sha"]
+    batches = {expected_workflow_path(i): i for i in range(1, BATCH_COUNT + 1)}
+    tracked = _verify_repository_state(root, sha)
+    actual = {
+        path for path in tracked
+        if re.fullmatch(r"\.github/workflows/test-all-packages-batch[0-9]+\.ya?ml", path)
+    }
+    if actual != batches.keys():
+        raise InventoryError(f"unexpected batch set: {min(actual ^ batches.keys())}")
+
+    registrations = {}
+    for path, batch in batches.items():
+        source = root / path
+        committed = _read_committed_workflow_bytes(root, sha, path)
+        if _read_workflow_bytes(source) != committed:
+            raise InventoryError(f"batch differs from its Git blob: {path}")
+        for job, filename in load_registrations(source, batch=batch):
+            package = f".github/workflows/{filename}"
+            if package in registrations:
+                raise InventoryError(f"workflow registered in multiple batches: {filename}")
+            registrations[package] = {"batch": batch, "job": job}
+    paths = {row["path"] for row in inventory["rows"]}
+    if paths != registrations.keys():
+        raise InventoryError(f"batch coverage mismatch: {min(paths ^ registrations.keys())}")
+    _verify_repository_state(root, sha)
+    return {
+        "schema": "arm-dashboard-agi-batch-review",
+        "version": 1,
+        "repository_sha": sha,
+        "batch_count": BATCH_COUNT,
+        "execution_enabled": False,
+        "publishable": False,
+        "rows": [row | registrations[row["path"]] for row in inventory["rows"]],
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Emit a deterministic JSON inventory of package workflows."
@@ -1004,16 +1088,24 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="trusted full Git commit SHA expected at repository HEAD",
     )
+    parser.add_argument(
+        "--batch-review",
+        action="store_true",
+        help="verify one-to-one batch coverage and include job names for manual review",
+    )
     return parser
 
 
 def _main(arguments: Sequence[str]) -> int:
     options = _build_parser().parse_args(arguments)
-    print(
-        canonical_json(
-            build_inventory(options.repo_root, options.expected_repository_sha)
-        )
-    )
+    root = options.repo_root.resolve()
+    inventory = build_inventory(root, options.expected_repository_sha)
+    if options.batch_review:
+        try:
+            inventory = build_batch_review(root, inventory)
+        except (ValueError, OSError) as exc:
+            raise InventoryError(f"cannot verify batch registrations: {exc}") from exc
+    print(canonical_json(inventory))
     return 0
 
 
