@@ -34,7 +34,10 @@ Before dispatch, an organization administrator must verify:
    can authenticate interactively for the root-only preparation steps. The
    group may read and execute the root-owned reviewed checkout but cannot
    modify it. Generic passwordless `sudo`, `install`, shell, and
-   service-management access are forbidden. After preparation, a CRB owner
+   service-management access are forbidden. Confirm the active policy supports
+   command digests and no old attester rule remains before dispatch. Preparation
+   rejects an existing rule or symlink; the syntax check alone cannot establish
+   actual operator access. After preparation, a CRB owner
    must install the exact digest-bound cleanup-attester rule described below;
    no other passwordless command is permitted.
 6. The trusted workstation has working `gh`, `git`, `jq`, `python3`, `ssh`, and
@@ -809,7 +812,8 @@ into dashboard result data or use them to change an Arm compatibility claim.
   deregistration. A malformed, linked or conflicting file still blocks cleanup.
   Never create or repair these signals by hand.
 - **Cancellation or timeout:** do not restart the permanent listener manually.
-  Wait for `github-actions-runner-libkrun-cleanup.service`, then run the
+  Wait for successful `github-actions-runner-libkrun-cleanup.service` completion.
+  Only on the original boot, with all original anchors still valid, run the
   finalizer for the exact run attempt and create a `cleanup-only` receipt. Do
   not download, synthesize, compare, or finalize evidence for that run.
 - **Cleanup failure:** keep the CRB isolated, preserve `/var/lib` evidence and
@@ -840,3 +844,59 @@ sudo journalctl --no-pager \
 
 Do not start `github-actions-runner-agi.service` manually while cleanup is
 failed or unverified.
+
+### Cancelled before assignment, previous boot
+
+After a reboot, **stop normal finalization**. The original boot cannot be
+attested from this boot, even within the freshness window. Do not replay a
+boot ID, move evidence, remove a registration or start a replacement. The
+following diagnostic is **not** a cleanup-only receipt or authorization.
+
+From a separate reviewed checkout containing the diagnostic, use the original
+private `TRUST_DIR` and its unchanged receipts. Never update the original
+checkout. Capture fresh, unmodified responses in a new private directory:
+
+```bash
+set -euo pipefail
+umask 077
+tool=.github/scripts/agi_operator_contract.py
+plan="${TRUST_DIR:?}/operator-plan-receipt.json"
+prep="$TRUST_DIR/operator-preparation-receipt.json"
+field() { python3 -IB "$tool" field --receipt "$plan" --name "$1"; }
+run="repos/ArmDeveloperEcosystem/ecosystem-dashboard-for-arm/actions/runs/$(field run_id)"
+attempt=$(field run_attempt)
+org=orgs/ArmDeveloperEcosystem/actions
+group="$org/runner-groups/$(field runner_group_id)"
+review=$(mktemp -d "$TRUST_DIR/review.XXXXXXXX")
+get() { gh api --hostname github.com --method GET "$1" > "$review/$2.json"; }
+get "$run" run
+get "$run/attempts/$attempt/jobs?per_page=100" jobs
+get "$group" group
+get "$group/repositories?per_page=100" repositories
+get "$group/runners?per_page=100" group-runners
+get "$org/runners?per_page=100" org-runners
+python3 -IB "$tool" review-cancelled \
+  --plan-receipt "$plan" --preparation-receipt "$prep" \
+  --run "$review/run.json" --jobs "$review/jobs.json" \
+  --group "$review/group.json" --repositories "$review/repositories.json" \
+  --group-runners "$review/group-runners.json" --org-runners "$review/org-runners.json"
+```
+
+This covers only the four-job libkrun dispatcher with a passed reference,
+unassigned cancelled jobs, and a unique offline idle registration. Stop on any
+error, including incomplete pages. A match means **owner review required**.
+Files cannot prove their own source, freshness or the absence of host activity.
+
+1. Have the CRB owner reconcile hardware inventory, boot history and the
+   original protected enrollment and cleanup records against the operator
+   anchors. Inspect the previous boot's service journals for admission, work
+   or failures. Preserve records in place. The certificate anchor is not a
+   file checksum.
+2. Independently check current services, processes, accounts, groups, mounts,
+   credentials and workspace residue. Confirm the permanent listener is unique,
+   online and idle. Verify group access and both inventories directly with the
+   organization owner. Resolve any ambiguity before considering retirement.
+3. Require a separately reviewed recovery change for this exact registration.
+   Refresh all checks before action and verify removal in both inventories
+   afterward. A cancelled attempt never yields a comparison or dashboard result.
+   Resume only with clean state, verified policy and a new approved attempt.

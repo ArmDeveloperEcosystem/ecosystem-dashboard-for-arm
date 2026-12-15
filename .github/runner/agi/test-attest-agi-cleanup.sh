@@ -344,7 +344,7 @@ expect_failure() {
   local label=$1 status
   shift
   set +e
-  (set -Eeuo pipefail; "$@") >/dev/null 2>&1
+  FAILURE_OUTPUT=$(set -Eeuo pipefail; "$@" 2>&1)
   status=$?
   set -e
   if [[ "$status" -eq 0 ]]; then
@@ -617,5 +617,44 @@ if [[ "$EUID" -ne 0 ]]; then
     --repository "$REPOSITORY" --repository-sha "$SHA" \
     --output "$OUTPUT_PARENT/root-gate.json"
 fi
+
+# Keep the original enrollment, cleanup and operator anchor; only the live boot changes.
+check_prior_boot() (
+  local run_dir before output_digest
+  ATTEST_PRODUCTION_MODE=true
+  DEFAULT_EVIDENCE_ROOT=$ATTEST_EVIDENCE_ROOT
+  ATTEST_INSTALLED_PATH=$FIXTURE/installed
+  DEFAULT_ATTESTER_PATH=$ATTEST_INSTALLED_PATH
+  chmod 0755 "$ATTEST_INSTALLED_PATH"
+  run_dir=$ATTEST_EVIDENCE_ROOT/$RUNNER_LABEL-$REGISTRATION_ID
+  mkdir "$run_dir"
+  SOURCE_CERTIFICATE=$run_dir/root-cleanup.txt
+  MOCK_FD_TARGET=$SOURCE_CERTIFICATE
+  ENROLLMENT_RECEIPT=$run_dir/enrollment-receipt.json
+  EXPECTED_ATTESTATION_OUTPUT=$run_dir/cleanup-attestation.json
+  write_enrollment_receipt
+  write_source_certificate
+  shopt -s dotglob
+  before=$("$MOCKS/sha256sum" "$run_dir"/* "$ATTEST_INSTALLED_PATH")
+
+  printf '%s\n' 76543210-89ab-4def-8123-456789abcdef > "$FIXTURE/next-boot-id"
+  ATTEST_BOOT_ID_FILE=$FIXTURE/next-boot-id
+  expect_failure prior-boot run_attester "$EXPECTED_ATTESTATION_OUTPUT"
+  [[ "$FAILURE_OUTPUT" == 'cleanup_attestation_error=root cleanup certificate belongs to an unrelated host or boot' ]]
+  [[ ! -e "$EXPECTED_ATTESTATION_OUTPUT" && ! -L "$EXPECTED_ATTESTATION_OUTPUT" ]]
+
+  # Without a published attestation, retirement must leave the evidence in place.
+  output_digest=$("$MOCKS/sha256sum" "$OUTPUT_ONE")
+  expect_failure prior-boot-retirement retire_attestation \
+    --retire-output "$EXPECTED_ATTESTATION_OUTPUT" --expected-output-sha "${output_digest%%[[:space:]]*}" \
+    --runner-label "$RUNNER_LABEL" --runner-registration-id "$REGISTRATION_ID" \
+    --enrollment-receipt-sha256 "$ENROLLMENT_RECEIPT_SHA256"
+  [[ "$FAILURE_OUTPUT" == 'cleanup_attestation_error=attestation output is unavailable' ]]
+  [[ "$("$MOCKS/sha256sum" "$run_dir"/* "$ATTEST_INSTALLED_PATH")" == "$before" ]]
+
+  ATTEST_BOOT_ID_FILE=$BOOT_ID_FILE
+  run_attester "$EXPECTED_ATTESTATION_OUTPUT" >/dev/null
+)
+check_prior_boot
 
 printf 'attest_agi_cleanup_tests=passed\n'

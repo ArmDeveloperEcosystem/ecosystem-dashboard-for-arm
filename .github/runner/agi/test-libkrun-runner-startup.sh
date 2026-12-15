@@ -556,7 +556,7 @@ SERVICE=worker CLEANUP_SERVICE=cleanup SHARED_SERVICE=shared
 RUNNER_USER=control JOB_USER=job WORK_GROUP=work JOB_GROUP=job RUNNER_GROUP=control
 STATE_DIR=state EVIDENCE_ROOT=evidence SHARED_DROPIN_DIR=dropin
 ADMISSION_HOOK=hook ADMISSION_CONFIG=config COMMAND_GUARD=guard JOB_SANDBOX=sandbox
-ATTESTER=attester CLEANUP_HELPER=helper SHARED_DROPIN=gate
+ATTESTER=attester ATTESTER_SUDOERS=attester-rule CLEANUP_HELPER=helper SHARED_DROPIN=gate
 record() {
   if ( : <&9 ) 2>/dev/null; then
     [[ "$*" != "start cleanup" ]] || echo lock-still-open >&3
@@ -597,6 +597,16 @@ def precheck(setup):
         cwd=fixture, capture_output=True, text=True, timeout=5, env={},
     )
 assert precheck("lookup_status=2").returncode == 0
+assert "ATTESTER_SUDOERS=/etc/sudoers.d/agi-libkrun-cleanup-attester\n" in source
+rule = fixture / "attester-rule"
+rule.write_text("prior rule")
+for existing in ("regular", "dangling"):
+    if existing == "dangling":
+        rule.symlink_to("missing")
+    blocked = precheck("lookup_status=2")
+    assert blocked.returncode == 1 and "Existing ephemeral runner path: attester-rule" in blocked.stderr
+    assert not blocked.stdout
+    rule.unlink()
 assert precheck("lookup_status=1").returncode == 1
 assert precheck('getent() { [[ "$*" == "group control" ]] || return 2; }').returncode == 1
 (fixture / "sandbox.new").symlink_to("missing")

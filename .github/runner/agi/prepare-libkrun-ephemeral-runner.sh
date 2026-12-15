@@ -14,6 +14,7 @@ SERVICE=github-actions-runner-libkrun.service
 CLEANUP_SERVICE=github-actions-runner-libkrun-cleanup.service
 CLEANUP_HELPER=/usr/local/libexec/agi-libkrun-cleanup
 ATTESTER=/usr/local/libexec/agi-libkrun-cleanup-attester
+ATTESTER_SUDOERS=/etc/sudoers.d/agi-libkrun-cleanup-attester
 ADMISSION_HOOK=/usr/local/libexec/agi-libkrun-admission-hook.sh
 ADMISSION_CONFIG=/etc/agi-libkrun-admission.conf
 JOB_SANDBOX=/usr/local/libexec/agi-libkrun-sandbox-exec
@@ -294,6 +295,7 @@ for group in "$RUNNER_GROUP" "$JOB_GROUP" "$WORK_GROUP"; do
   require_absent group "$group"
 done
 for path in "$INSTALL_DIR" "/home/$RUNNER_USER" "/home/$JOB_USER" "$STATE_DIR" "$ATTESTER" \
+  "$ATTESTER_SUDOERS" \
   /usr/local/libexec/agi-libkrun-config-exec \
   "$ADMISSION_CONFIG" "$ADMISSION_HOOK" "$CLEANUP_HELPER" "$COMMAND_GUARD" \
   "$JOB_SANDBOX" "$JOB_SANDBOX.new" "$SHARED_DROPIN" \
