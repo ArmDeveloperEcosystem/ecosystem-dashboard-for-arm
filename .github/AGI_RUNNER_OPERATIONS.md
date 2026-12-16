@@ -130,10 +130,54 @@ ssh -o BatchMode=yes -o IdentitiesOnly=yes \
 set -uo pipefail
 operator=$(id -un)
 [[ "$operator" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$operator" != root ]]
-printf '%s ALL=(root) NOPASSWD: sha256:%064d %s\n' "$operator" 0 \
-  /usr/local/libexec/agi-libkrun-cleanup-attester | /usr/sbin/visudo -cf -
-CHECK_POLICY
+status=0
+python3 -IB - /var/lib/agi-libkrun-evidence /var/lib/agi-libkrun-last-cleanup \
+  /var/lib/agi-libkrun-ephemeral /opt/actions-runner-libkrun \
+  /usr/local/libexec/agi-libkrun-cleanup-attester \
+  /etc/sudoers.d/agi-libkrun-cleanup-attester \
+  /run/agi-libkrun-plan-receipt.json /run/agi-libkrun-registration-token <<'PY' || status=1
+from pathlib import Path
+import stat
+import sys
 
+blocked = False
+for path in map(Path, sys.argv[1:]):
+    for part in (*reversed(path.parents), path):
+        try:
+            mode = part.lstat().st_mode
+        except FileNotFoundError:
+            break
+        except OSError as error:
+            print(f"Cannot check {part}: {error.strerror}", file=sys.stderr)
+        else:
+            if part != path and stat.S_ISDIR(mode):
+                continue
+            print(f"Prior runner state or unexpected path: {part}", file=sys.stderr)
+        blocked = True
+        break
+if blocked:
+    sys.exit("Preserve prior state for owner review; stop before dispatch.")
+PY
+printf '%s ALL=(root) NOPASSWD: sha256:%064d %s\n' "$operator" 0 \
+  /usr/local/libexec/agi-libkrun-cleanup-attester | /usr/sbin/visudo -cf - || status=1
+exit "$status"
+CHECK_POLICY
+```
+
+Replace `github-runner-operator` only with the approved non-root CRB account.
+Never establish host trust from an unverified `ssh-keyscan` result.
+The read-only preflight checks both the lifecycle paths above and the active
+policy parser. Stop on prior state (even an empty evidence directory), symlinks,
+inaccessible paths or a failed probe. Do not delete anything to retry.
+This early check does not replace the locked checks during preparation.
+This syntax probe sends a placeholder digest to the active validator on stdin.
+It installs nothing. If rejected (for example by Ubuntu 26.04's sudo-rs),
+stop before dispatch and ask the CRB owner for a digest-capable configuration.
+Do not switch providers, drop the checksum, or install the probe rule.
+
+Only after all checks pass, dispatch once from the same trusted shell:
+
+```bash
 REVIEWED_SHA=$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)
 [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]
 gh workflow run agi-cohort-dispatch.yml \
@@ -141,13 +185,6 @@ gh workflow run agi-cohort-dispatch.yml \
   --ref main \
   -f "reviewed_commit_sha=$REVIEWED_SHA"
 ```
-
-Replace `github-runner-operator` only with the approved non-root CRB account.
-Never establish host trust from an unverified `ssh-keyscan` result.
-This syntax probe sends a placeholder digest to the active validator on stdin.
-It installs nothing. If rejected (for example by Ubuntu 26.04's sudo-rs),
-stop before dispatch and ask the CRB owner for a digest-capable configuration.
-Do not switch providers, drop the checksum, or install the probe rule.
 
 Open the newly created run, confirm it is the only new dispatch for the SHA,
 and record its numeric ID. Then bind that ID back to GitHub's immutable run
@@ -886,6 +923,11 @@ This covers only the four-job libkrun dispatcher with a passed reference,
 unassigned cancelled jobs, and a unique offline idle registration. Stop on any
 error, including incomplete pages. A match means **owner review required**.
 Files cannot prove their own source, freshness or the absence of host activity.
+If neither inventory shows the registration, preserve the original records and
+ask the owner to reconcile the disappearance using the previous snapshots
+and, where available, GitHub audit history. A 404
+alone does not distinguish deletion from lost visibility. Do not retry deletion,
+start a replacement or treat an absent registration as a cleanup receipt.
 
 1. Have the CRB owner reconcile hardware inventory, boot history and the
    original protected enrollment and cleanup records against the operator
