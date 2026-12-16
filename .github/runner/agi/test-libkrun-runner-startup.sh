@@ -876,7 +876,9 @@ if grep -Fq '/usr/bin/tar \' "$WORKFLOW"; then
   echo "GNU tar must not run inside the RestrictSUIDSGID sandbox." >&2
   exit 1
 fi
-grep -Fxq 'libarchive-tools=3.8.5-1ubuntu2.3' \
+grep -Fxq 'binutils=2.46-3ubuntu2.2' \
+  "$SCRIPT_DIR/libkrun-packages.ubuntu-26.04.lock"
+grep -Fxq 'libarchive-tools=3.8.5-1ubuntu2.4' \
   "$SCRIPT_DIR/libkrun-packages.ubuntu-26.04.lock"
 if grep -Fq 'chmod 2770 \' "$WORKFLOW"; then
   echo "The hardened runner must not set SGID bits from workflow code." >&2
