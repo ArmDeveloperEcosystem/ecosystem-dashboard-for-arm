@@ -877,7 +877,7 @@ def _check_cancelled_jobs(
             raise OperatorContractError("cancelled job assignment or steps are not empty")
 
 
-def _check_registration(path: Path, plan: dict[str, Any], registration: int) -> None:
+def _check_registration(path: Path, plan: dict[str, Any], registration: int) -> bool:
     found = False
     for row in _complete_rows(path, "runners"):
         labels = row.get("labels")
@@ -898,8 +898,7 @@ def _check_registration(path: Path, plan: dict[str, Any], registration: int) -> 
         ):
             raise OperatorContractError("expected one exact offline, idle registration")
         found = True
-    if not found:
-        raise OperatorContractError("registration missing from inventory")
+    return found
 
 
 def review_cancelled(arguments: argparse.Namespace) -> None:
@@ -926,8 +925,16 @@ def review_cancelled(arguments: argparse.Namespace) -> None:
     # Two independent GETs can have identical content, but must not reuse a file.
     if arguments.group_runners.samefile(arguments.org_runners):
         raise OperatorContractError("group and organization require separate snapshots")
-    _check_registration(arguments.group_runners, plan, registration)
-    _check_registration(arguments.org_runners, plan, registration)
+    in_group = _check_registration(arguments.group_runners, plan, registration)
+    in_org = _check_registration(arguments.org_runners, plan, registration)
+    if in_group != in_org:
+        raise OperatorContractError("registration inventories disagree")
+    if not in_group:
+        # Missing from both lists is not proof of retirement or host cleanup.
+        raise OperatorContractError(
+            "registration not visible in either inventory; preserve previous-boot "
+            "evidence for owner review; no deletion, retirement or replacement authorized"
+        )
     print(canonical_json({
         "run_id": plan["run_id"], "run_attempt": plan["run_attempt"],
         "runner_registration_id": prep["runner_registration_id"],
