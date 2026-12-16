@@ -18,6 +18,14 @@ extract() {
     END { exit !done }
   ' "$1" > "$fixture/$2"
 }
+
+# Root preflight must never source the runbook. Compare it with the tested code below.
+extract "${BASH_SOURCE[0]}" PROMOTED_TOKEN_MATCHES
+if ! awk '/^promoted_token_matches\(\)/,/^}/' "$operations" | cmp -s - "$fixture/PROMOTED_TOKEN_MATCHES"; then
+  echo "The runbook must contain exactly one copy of the reviewed promoted_token_matches function." >&2
+  exit 1
+fi
+
 extract "$prepare" PREPARATION_RECOVERY
 extract "$prepare" PREPARATION_TOKEN_CLEANUP
 extract "$prepare" REGISTRATION_ATTEMPT
@@ -30,9 +38,6 @@ extract "$cleanup" LOCAL_REGISTRATION_GATE
 extract "$cleanup" CLEANUP_EVIDENCE_GATE
 awk '/^import json$/ { capture=1 } /^PY$/ { exit } capture { print }' \
   "$fixture/CLEANUP_RUNNER_METADATA_VALIDATOR" > "$fixture/metadata.py"
-awk '/^promoted_token_matches\(\)/ { capture = 1 }
-     capture { print }
-     capture && /^}/ { exit }' "$operations" > "$fixture/promoted"
 test "$(grep -Fc 'cleanup_promoted_token' "$operations")" -eq 3
 if grep -Fq 'rm -f -- /run/agi-libkrun-registration-token' "$operations"; then
   echo "The operator must never unlink a promoted token by pathname alone." >&2
@@ -68,6 +73,7 @@ touch "$fixture/before/before-registration" "$fixture/pending/registration-pendi
   "$fixture/ready/restart-shared-runner" "$fixture/conflict/restart-shared-runner" \
   "$fixture/conflict/registration-pending" "$fixture/file" "$fixture/input"
 ln -s ready "$fixture/link"
+ln -s input "$fixture/input-link"
 ln -s missing "$fixture/dangling"
 mkdir "$fixture/install"
 metadata='{"agentId":2468,"agentName":"fixture","gitHubUrl":"https://github.com/ArmDeveloperEcosystem","workFolder":"_work"}'
@@ -103,12 +109,18 @@ mv() {
 }
 stat() {
   case "${!#}" in
-    input) echo 0:0:600:1:1:2 ;;
+    input|input-link) echo 0:0:600:1:1:2 ;;
     */restart-shared-runner)
       if [[ $scenario == bad-mode ]]; then echo 0:0:644:1:0; else echo 0:0:600:1:0; fi ;;
     *) echo 0:0:711 ;;
   esac
 }
+# BEGIN_PROMOTED_TOKEN_MATCHES
+promoted_token_matches() {
+  [[ "$ROOT_TOKEN_ID" == 0:0:600:1:* && -f "$ROOT_TOKEN" && ! -L "$ROOT_TOKEN" \
+    && "$(stat -c '%u:%g:%a:%h:%d:%i' -- "$ROOT_TOKEN")" == "$ROOT_TOKEN_ID" ]]
+}
+# END_PROMOTED_TOKEN_MATCHES
 case "$scenario" in
   admit)
     RUNNER_METADATA=install/.runner
@@ -151,12 +163,11 @@ case "$scenario" in
     echo "authorized $registration"
     exit 0 ;;
   promotion)
-    . ./promoted
     ROOT_TOKEN=input ROOT_TOKEN_ID=$TOKEN_FILE_ID
     if promoted_token_matches; then exit 2; fi
     ROOT_TOKEN_ID=0:0:600:1:1:2
     promoted_token_matches
-    ROOT_TOKEN=link
+    ROOT_TOKEN=input-link
     if promoted_token_matches; then exit 3; fi
     echo matched
     exit 0 ;;

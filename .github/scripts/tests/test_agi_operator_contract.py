@@ -8,7 +8,9 @@ from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -151,6 +153,45 @@ def _cancelled_snapshots() -> dict[str, dict]:
 
 
 class OperatorContractTests(unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "run the workstation preflight without privileges")
+    def test_preflight_blocks_prior_state_before_dispatch(self) -> None:
+        runbook = (SCRIPTS.parent / "AGI_RUNNER_OPERATIONS.md").read_text()
+        before, _ = runbook.split("gh workflow run agi-cohort-dispatch.yml", 1)
+        probe = before.split("<<'CHECK_POLICY'\n", 1)[1].split("\nCHECK_POLICY\n```", 1)[0]
+        paths, checks = probe.split("<<'PY'", 1)
+        prefix, arguments = paths.split("python3 -IB - ", 1)
+        self.assertCountEqual(arguments.replace("\\", "").split(), [
+            "/var/lib/agi-libkrun-evidence", "/var/lib/agi-libkrun-last-cleanup",
+            "/var/lib/agi-libkrun-ephemeral", "/opt/actions-runner-libkrun",
+            "/usr/local/libexec/agi-libkrun-cleanup-attester",
+            "/etc/sudoers.d/agi-libkrun-cleanup-attester",
+            "/run/agi-libkrun-plan-receipt.json", "/run/agi-libkrun-registration-token",
+        ])
+        self.assertIn("/usr/sbin/visudo -cf -", checks)
+        script = prefix + """policy=$2
+visudo() { cat >/dev/null; echo policy-checked; return "$policy"; }
+python3 -IB - missing "$1" <<'PY'""" + checks.replace("/usr/sbin/visudo -cf -", "visudo")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "prior").touch()
+            (root / "link").symlink_to("missing")
+            (root / "parent").symlink_to(root)
+            (root / "private").mkdir(mode=0)
+            for item in ("missing", "prior", "link", "prior/child", "link/child",
+                         "parent/child", "private/child", "."):
+                for policy in (0, 1):
+                    with self.subTest(path=item, policy=policy):
+                        result = subprocess.run(
+                            ["bash", "-ec", script, "probe", item, str(policy)], cwd=root,
+                            text=True, capture_output=True, timeout=5,
+                        )
+                        self.assertEqual(result.returncode, policy if item == "missing" else 1)
+                        self.assertIn("policy-checked", result.stdout)
+                        if item != "missing":
+                            self.assertIn("before dispatch", result.stderr)
+            self.assertTrue((root / "prior").is_file())
+            self.assertTrue((root / "link").is_symlink())
+
     def _create_plan_receipt(
         self,
         root: Path,
@@ -328,6 +369,7 @@ class OperatorContractTests(unittest.TestCase):
 
     def _review_cancelled_cli(
         self, snapshots: dict, expected_exit: int, *, reuse_inventory: bool = False,
+        error: str = "",
     ) -> str:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -353,6 +395,8 @@ class OperatorContractTests(unittest.TestCase):
                 redirect_stderr(io.StringIO()) as stderr,
             ):
                 self.assertEqual(contract.main(), expected_exit, stderr.getvalue())
+                if error:
+                    self.assertIn(error, stderr.getvalue())
             self.assertEqual(set(root.iterdir()), inputs)
             return stdout.getvalue()
 
@@ -370,6 +414,17 @@ class OperatorContractTests(unittest.TestCase):
         snapshots["org-runners"] = snapshots["group-runners"]
         self._review_cancelled_cli(snapshots, 0)
         self.assertEqual(self._review_cancelled_cli(snapshots, 1, reuse_inventory=True), "")
+
+    def test_absence_and_partial_visibility_cannot_retire_a_runner(self) -> None:
+        snapshots = _cancelled_snapshots()
+        snapshots["group-runners"] = {"total_count": 0, "runners": []}
+        self.assertEqual(self._review_cancelled_cli(snapshots, 1, error="inventories disagree"), "")
+        snapshots["org-runners"] = {"total_count": 0, "runners": []}
+        self.assertEqual(self._review_cancelled_cli(snapshots, 1, error="not visible in either"), "")
+        snapshots["org-runners"] = {"total_count": 1, "runners": [{
+            "id": 999, "name": NAME, "labels": [],
+        }]}
+        self.assertEqual(self._review_cancelled_cli(snapshots, 1, error="ambiguous runner"), "")
 
     def test_review_cancelled_rejects_inconsistent_snapshots_without_output(self) -> None:
         snapshots = _cancelled_snapshots()

@@ -176,6 +176,7 @@ if [[ -n "$("${git_command[@]}" status --porcelain=v1 --untracked-files=all)" ]]
 fi
 
 reviewed_paths=(
+  .github/AGI_RUNNER_OPERATIONS.md
   .github/runner/agi/attest-agi-cleanup.sh
   .github/runner/agi/admit-libkrun-job.sh
   .github/runner/agi/complete-libkrun-job.sh
@@ -211,7 +212,7 @@ reviewed_paths=(
 )
 for reviewed_path in "${reviewed_paths[@]}"; do
   expected_blob=$("${git_command[@]}" rev-parse "$EXPECTED_SHA:$reviewed_path")
-  actual_blob=$("${git_command[@]}" hash-object "$REPOSITORY_ROOT/$reviewed_path")
+  actual_blob=$("${git_command[@]}" hash-object --no-filters "$REPOSITORY_ROOT/$reviewed_path")
   if [[ "$actual_blob" != "$expected_blob" ]]; then
     echo "Reviewed source mismatch: $reviewed_path" >&2
     exit 1
